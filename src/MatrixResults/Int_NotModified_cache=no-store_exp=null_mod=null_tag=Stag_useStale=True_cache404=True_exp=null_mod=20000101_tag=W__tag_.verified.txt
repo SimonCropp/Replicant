@@ -1,12 +1,14 @@
 ﻿{
-  FromDisk: false,
+  FromDisk: true,
   Stored: false,
   Revalidated: true,
   Response: {
-    Status: 304 Not Modified,
+    Status: 200 OK,
     Headers: {
-      Cache-Control: no-store,
-      ETag: "tag"
+      LastModified: Sat, 01 Jan 2000 00:00:00 GMT
+    },
+    Content: {
+      Headers: {}
     }
   }
 }

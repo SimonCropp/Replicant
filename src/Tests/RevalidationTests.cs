@@ -243,6 +243,133 @@ public class RevalidationTests
         await Assert.That(mock.Requests).HasSingleItem();
     }
 
+    [Test]
+    public async Task ErrorWithNoStore_WithStaleIfError_ReturnsStale()
+    {
+        var path = CachePath();
+        var inner = new MockHttpMessageHandler(
+            new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("cached")
+            },
+            new HttpResponseMessage(HttpStatusCode.InternalServerError)
+            {
+                Content = new StringContent("error"),
+                Headers =
+                {
+                    CacheControl = new()
+                    {
+                        NoStore = true
+                    }
+                }
+            });
+        using var handler = new ReplicantHandler(path, inner, staleIfError: true);
+        using var client = new HttpClient(handler);
+        var uri = "http://example.com/error-no-store-stale";
+
+        await Assert.That(await client.GetStringAsync(uri)).IsEqualTo("cached");
+
+        using var response = await client.GetAsync(uri);
+
+        await Assert.That(response.StatusCode).IsEqualTo(HttpStatusCode.OK);
+        await Assert.That(await response.Content.ReadAsStringAsync()).IsEqualTo("cached");
+    }
+
+    [Test]
+    public async Task ErrorWithNoStore_WithStaleIfError_HttpCache_ReturnsStale()
+    {
+        var path = CachePath();
+        var mock = new MockHttpClient(
+            new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+            {
+                Content = new StringContent("error"),
+                Headers =
+                {
+                    CacheControl = new()
+                    {
+                        NoStore = true
+                    }
+                }
+            });
+        await using var cache = new HttpCache(path, mock);
+        var uri = "http://test/error-no-store-stale";
+        await cache.AddItemAsync(uri, "cached", expiry: DateTimeOffset.UtcNow.AddDays(-1));
+
+        await Assert.That(await cache.StringAsync(uri, staleIfError: true)).IsEqualTo("cached");
+        await Assert.That(mock.Requests).HasSingleItem();
+    }
+
+    [Test]
+    public async Task NotModifiedWithNoStore_IsHit()
+    {
+        var path = CachePath();
+        var inner = new MockHttpMessageHandler(
+            new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("cached"),
+                Headers =
+                {
+                    ETag = new("\"v1\"")
+                }
+            },
+            new HttpResponseMessage(HttpStatusCode.NotModified)
+            {
+                Content = new StringContent(""),
+                Headers =
+                {
+                    CacheControl = new()
+                    {
+                        NoStore = true
+                    }
+                }
+            });
+        using var handler = new ReplicantHandler(path, inner);
+        using var client = new HttpClient(handler);
+        var uri = "http://example.com/not-modified-no-store";
+
+        await Assert.That(await client.GetStringAsync(uri)).IsEqualTo("cached");
+        await Assert.That(await client.GetStringAsync(uri)).IsEqualTo("cached");
+    }
+
+    [Test]
+    public async Task Cache404WithNoStore_OnRevalidation_KeepsCachedEntry()
+    {
+        var path = CachePath();
+        var inner = new MockHttpMessageHandler(
+            new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("cached")
+            },
+            new HttpResponseMessage(HttpStatusCode.NotFound)
+            {
+                Content = new StringContent("gone"),
+                Headers =
+                {
+                    CacheControl = new()
+                    {
+                        NoStore = true
+                    }
+                }
+            },
+            new HttpResponseMessage(HttpStatusCode.NotModified)
+            {
+                Content = new StringContent("")
+            });
+        using var handler = new ReplicantHandler(path, inner, cache404: true);
+        using var client = new HttpClient(handler);
+        var uri = "http://example.com/cache404-no-store";
+
+        await Assert.That(await client.GetStringAsync(uri)).IsEqualTo("cached");
+
+        using (var response = await client.GetAsync(uri))
+        {
+            await Assert.That(response.StatusCode).IsEqualTo(HttpStatusCode.NotFound);
+        }
+
+        // no-store applies to a 404 even with cache404, so the cached entry is not replaced
+        await Assert.That(await client.GetStringAsync(uri)).IsEqualTo("cached");
+    }
+
     class FakeServer(string? etag, string content) :
         HttpMessageHandler
     {
