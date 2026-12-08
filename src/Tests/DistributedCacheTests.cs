@@ -82,6 +82,28 @@ public class DistributedCacheTests
     }
 
     [Test]
+    public async Task PurgeTimer_RemovesExpiredEntries()
+    {
+        var path = CachePath();
+        using var cache = new ReplicantDistributedCache(path, 1000, TimeSpan.FromMilliseconds(10));
+
+        cache.Set("key1", "hello"u8.ToArray(), new()
+        {
+            AbsoluteExpirationRelativeToNow = TimeSpan.FromMilliseconds(1)
+        });
+
+        // Never read, so only the timer can remove it
+        var timeout = DateTime.UtcNow.AddSeconds(10);
+        while (Directory.GetFiles(path).Length > 0 &&
+               DateTime.UtcNow < timeout)
+        {
+            await Task.Delay(10);
+        }
+
+        await Assert.That(Directory.GetFiles(path)).IsEmpty();
+    }
+
+    [Test]
     public async Task SlidingExpiration()
     {
         var path = CachePath();
