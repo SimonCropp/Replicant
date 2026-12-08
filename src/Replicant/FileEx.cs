@@ -5,9 +5,19 @@
     // Written as the expiry of an entry that has no expiry information
     public static DateTime MinFileDate { get; }  = DateTime.FromFileTimeUtc(1);
 
+    // A file system does not hand back exactly what was set. Linux and macOS store times relative
+    // to 1970, so the 1601 marker can come back shifted or clamped to the epoch. No real expiry
+    // is before 1970, so anything up to a day after it is the marker.
+    static DateTime noExpiryLimit = new(1970, 1, 2, 0, 0, 0, DateTimeKind.Utc);
+
+    public static bool IsNoExpiry(DateTime lastWriteTimeUtc) =>
+        lastWriteTimeUtc < noExpiryLimit;
+
     // Written as the expiry of an entry that is already expired but whose expiry can't be stored as a file time,
-    // e.g. no-cache or an invalid Expires such as "-1". Kept distinct from MinFileDate.
-    public static DateTime ExpiredFileDate { get; } = new(1970, 1, 2, 0, 0, 0, DateTimeKind.Utc);
+    // e.g. no-cache, an invalid Expires such as "-1", or an Expires before 1970. The earliest time IsNoExpiry
+    // does not treat as the no expiry marker, so it is kept distinct from MinFileDate, and it round trips on
+    // Linux and macOS.
+    public static DateTime ExpiredFileDate { get; } = noExpiryLimit;
 
     public static string TempPath { get; } = Path.GetTempPath();
 

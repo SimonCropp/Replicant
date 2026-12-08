@@ -6,8 +6,9 @@ class CacheStore
     int maxEntries;
     Timer timer;
     Action purgeOldAction;
+    TimeSpan purgeInterval;
 
-    static TimeSpan purgeInterval = TimeSpan.FromMinutes(10);
+    static TimeSpan defaultPurgeInterval = TimeSpan.FromMinutes(10);
     static TimeSpan ignoreTimeSpan = TimeSpan.FromMilliseconds(-1);
 
     static JsonSerializerOptions serializerOptions = new()
@@ -20,7 +21,7 @@ class CacheStore
         Indented = true
     };
 
-    public CacheStore(string directory, int maxEntries, Action? onTimerPurge = null)
+    public CacheStore(string directory, int maxEntries, Action? onTimerPurge = null, TimeSpan? purgeInterval = null)
     {
         Guard.AgainstNullOrEmpty(directory, nameof(directory));
         if (maxEntries < 100)
@@ -40,24 +41,58 @@ class CacheStore
         Directory.CreateDirectory(this.directory);
 
         purgeOldAction = onTimerPurge ?? PurgeOld;
-        timer = new(_ => PauseAndPurgeOld(), null, ignoreTimeSpan, purgeInterval);
+        this.purgeInterval = purgeInterval ?? defaultPurgeInterval;
+        // One shot: the callback schedules the next purge once it finishes, so purges never overlap.
+        timer = new(_ => PurgeOldAndReschedule(), null, this.purgeInterval, ignoreTimeSpan);
     }
 
     public FilePair? FindContentFileForUri(Uri uri)
     {
         var hash = Hash.Compute(uri.AbsoluteUri);
-        // Last write time holds the expiry, so order by creation time to pick the most recently stored entry.
-        // Superseded entries are normally removed on store, but can remain if they were locked at the time.
-        var file = Directory
-            .EnumerateFiles(directory, $"{hash}_*.bin")
-            .MaxBy(File.GetCreationTimeUtc);
+        var copies = GetCopies(hash);
 
-        if (file == null)
+        if (copies.Count == 0)
         {
             return null;
         }
 
-        return FilePair.FromContentFile(file);
+        var newest = copies.MaxBy(_ => _.stored);
+        PurgeCopiesStoredBefore(copies, newest.stored);
+        return newest.pair;
+    }
+
+    // Each stored response gets a file name from its Last-Modified and ETag, so storing a newer
+    // response for a URI does not replace the older copy. Order the copies by when they were stored.
+    List<(FilePair pair, DateTime stored)> GetCopies(string hash) =>
+        Directory
+            .EnumerateFiles(directory, $"{hash}_*.bin")
+            .Select(FilePair.FromContentFile)
+            .Select(_ => (_, _.GetStoredTime()))
+            .ToList();
+
+    static void PurgeCopiesStoredBefore(List<(FilePair pair, DateTime stored)> copies, DateTime stored)
+    {
+        foreach (var copy in copies)
+        {
+            if (copy.stored < stored)
+            {
+                TryPurge(copy.pair);
+            }
+        }
+    }
+
+    // A superseded copy that cannot be removed now is removed on a later lookup or store.
+    // Failing to remove it must not fail the request that found or stored the newer copy.
+    static void TryPurge(FilePair pair)
+    {
+        try
+        {
+            pair.PurgeItem();
+        }
+        catch (Exception exception)
+        {
+            HttpCache.LogError($"Could not purge superseded item. Path: {pair.Content}. Error: {exception.Message}");
+        }
     }
 
     public async Task<FilePair> AddItemAsync(
@@ -141,12 +176,10 @@ class CacheStore
         var contentFile = Path.Combine(directory, timestamp.ContentFileName);
         var metaFile = Path.Combine(directory, timestamp.MetaFileName);
 
-        FilePair result;
         try
         {
             File.Move(tempFile.Content, contentFile, true);
             File.Move(tempFile.Meta, metaFile, true);
-            result = new(contentFile, metaFile);
         }
         catch (Exception exception)
             when (exception is IOException or UnauthorizedAccessException)
@@ -160,37 +193,15 @@ class CacheStore
             {
                 var newContent = $"{newName}.bin";
                 File.Move(tempFile.Content, newContent, true);
-                result = new(newContent, newMeta);
+                return new(newContent, newMeta);
             }
-            else
-            {
-                result = new(contentFile, newMeta);
-            }
+
+            return new(contentFile, newMeta);
         }
 
-        PurgeSuperseded(timestamp.UriHash, result.Content);
-        return result;
-    }
-
-    // A newer response for the same uri replaces any previously stored entries
-    void PurgeSuperseded(string uriHash, string currentContent)
-    {
-        foreach (var file in Directory.EnumerateFiles(directory, $"{uriHash}_*.bin"))
-        {
-            if (string.Equals(file, currentContent, StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            try
-            {
-                FilePair.FromContentFile(file).PurgeItem();
-            }
-            catch (Exception exception)
-            {
-                HttpCache.LogError($"Could not purge superseded item. Path: {file}. {exception.Message}");
-            }
-        }
+        var pair = new FilePair(contentFile, metaFile);
+        PurgeCopiesStoredBefore(GetCopies(timestamp.UriHash), pair.GetStoredTime());
+        return pair;
     }
 
     public static HttpResponseMessage BuildResponseFromCache(FilePair file)
@@ -211,16 +222,25 @@ class CacheStore
         )
         && staleIfError;
 
-    void PauseAndPurgeOld()
+    // Runs on a thread pool thread, where an unhandled exception would end the process.
+    void PurgeOldAndReschedule()
     {
-        timer.Change(ignoreTimeSpan, ignoreTimeSpan);
         try
         {
             purgeOldAction();
         }
-        finally
+        catch (Exception exception)
+        {
+            HttpCache.LogError($"Could not purge old items. Directory: {directory}. Error: {exception.Message}");
+        }
+
+        try
         {
             timer.Change(purgeInterval, ignoreTimeSpan);
+        }
+        catch (ObjectDisposedException)
+        {
+            // Disposed while purging
         }
     }
 

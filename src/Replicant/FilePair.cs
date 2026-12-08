@@ -14,6 +14,12 @@ readonly struct FilePair(string content, string meta)
     public static FilePair FromContentFile(FileInfo path) =>
         FromContentFile(path.FullName);
 
+    // When the entry was stored. Not the content file's creation time, which Linux does not
+    // reliably report, nor its last write time, which holds the expiry. The meta file is
+    // written once when the entry is stored and never touched after.
+    public DateTime GetStoredTime() =>
+        File.GetLastWriteTimeUtc(Meta);
+
     public void Delete()
     {
         File.Delete(Content);
@@ -35,7 +41,7 @@ readonly struct FilePair(string content, string meta)
 
         var expiryDate = expiry.Value.UtcDateTime;
 
-        if (expiryDate <= FileEx.MinFileDate)
+        if (expiryDate < FileEx.ExpiredFileDate)
         {
             return FileEx.ExpiredFileDate;
         }

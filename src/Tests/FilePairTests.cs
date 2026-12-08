@@ -1,8 +1,7 @@
-﻿[TestFixture]
-public class FilePairTests
+﻿public class FilePairTests
 {
     [Test]
-    public void FromContentFile_WithJsonFile_CreatesSelfReferencingPair()
+    public async Task FromContentFile_WithJsonFile_CreatesSelfReferencingPair()
     {
         // FromContentFile expects a .bin content file and derives the .json meta path.
         // If given a .json file, both Content and Meta will point to the same file.
@@ -10,26 +9,24 @@ public class FilePairTests
 
         var pair = FilePair.FromContentFile(jsonPath);
 
-        AreEqual(jsonPath, pair.Content);
-        AreEqual(jsonPath, pair.Meta);
+        await Assert.That(pair.Content).IsEqualTo(jsonPath);
+        await Assert.That(pair.Meta).IsEqualTo(jsonPath);
     }
 
     [Test]
-    public void SetExpiry_ShouldSetMinFileDate_WhenExpiryIsNull()
+    public async Task SetExpiry_ShouldSetMinFileDate_WhenExpiryIsNull()
     {
         var path = Path.GetTempFileName();
         try
         {
             // Arrange
             var filePair = new FilePair(path, "");
-            var expectedDate = FileEx.MinFileDate;
-
             // Act
             filePair.SetExpiry(null);
 
             // Assert
             var actualDate = File.GetLastWriteTimeUtc(path);
-            AreEqual(expectedDate, actualDate);
+            await Assert.That(FileEx.IsNoExpiry(actualDate)).IsTrue();
         }
         finally
         {
@@ -38,7 +35,7 @@ public class FilePairTests
     }
 
     [Test]
-    public void SetExpiry_ShouldSetExpiryDate_WhenExpiryIsProvided()
+    public async Task SetExpiry_ShouldSetExpiryDate_WhenExpiryIsProvided()
     {
         // Arrange
         var path = Path.GetTempFileName();
@@ -52,7 +49,7 @@ public class FilePairTests
 
             // Assert
             var actualDate = File.GetLastWriteTimeUtc(path);
-            AreEqual(expiryDate.UtcDateTime, actualDate);
+            await Assert.That(actualDate).IsEqualTo(expiryDate.UtcDateTime);
         }
         finally
         {
@@ -61,7 +58,7 @@ public class FilePairTests
     }
 
     [Test]
-    public void SetExpiry_ShouldSetExpiredFileDate_WhenExpiryIsBeforeMinFileDate()
+    public async Task SetExpiry_ShouldSetExpiredFileDate_WhenExpiryIsBeforeMinFileDate()
     {
         // Arrange
         var path = Path.GetTempFileName();
@@ -74,7 +71,8 @@ public class FilePairTests
 
             // Assert
             var actualDate = File.GetLastWriteTimeUtc(path);
-            AreEqual(FileEx.ExpiredFileDate, actualDate);
+            await Assert.That(actualDate).IsEqualTo(FileEx.ExpiredFileDate);
+            await Assert.That(FileEx.IsNoExpiry(actualDate)).IsFalse();
         }
         finally
         {
@@ -83,7 +81,7 @@ public class FilePairTests
     }
 
     [Test]
-    public void SetExpiry_WithNegativeMaxAgeResultingInPastDate_ShouldNotThrow()
+    public async Task SetExpiry_WithNegativeMaxAgeResultingInPastDate_ShouldNotThrow()
     {
         // Regression test for https://github.com/SimonCropp/Replicant/issues/176
         // When HTTP response has negative max-age (e.g., max-age=-1), the calculated
@@ -101,7 +99,7 @@ public class FilePairTests
 
             // Past dates are still valid, just means content is already expired
             var actualDate = File.GetLastWriteTimeUtc(path);
-            AreEqual(pastExpiry.UtcDateTime, actualDate);
+            await Assert.That(actualDate).IsEqualTo(pastExpiry.UtcDateTime);
         }
         finally
         {
@@ -110,7 +108,7 @@ public class FilePairTests
     }
 
     [Test]
-    public void SetExpiry_WithDateBeforeWin32Epoch_ShouldNotThrow()
+    public async Task SetExpiry_WithDateBeforeWin32Epoch_ShouldNotThrow()
     {
         // Regression test for https://github.com/SimonCropp/Replicant/issues/176
         // Dates before 1601-01-01 (Win32 FileTime epoch) would throw
@@ -127,7 +125,8 @@ public class FilePairTests
             filePair.SetExpiry(invalidDate);
 
             var actualDate = File.GetLastWriteTimeUtc(path);
-            AreEqual(FileEx.ExpiredFileDate, actualDate);
+            await Assert.That(actualDate).IsEqualTo(FileEx.ExpiredFileDate);
+            await Assert.That(FileEx.IsNoExpiry(actualDate)).IsFalse();
         }
         finally
         {
@@ -136,23 +135,23 @@ public class FilePairTests
     }
 
     [Test]
-    public void SetExpiry_NoExpiryAndAlreadyExpired_AreDistinguishable()
+    public async Task SetExpiry_NoExpiryAndAlreadyExpired_AreDistinguishable()
     {
         var directory = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName());
         Directory.CreateDirectory(directory);
         try
         {
             var path = Path.Combine(directory, "92cb8761e3e5246f873da524f438f95468eb3d36_2021-03-22T095023_.bin");
-            File.WriteAllText(path, "");
+            await File.WriteAllTextAsync(path, "");
             var filePair = new FilePair(path, "");
 
             filePair.SetExpiry(null);
-            Null(Timestamp.FromPath(path).Expiry);
+            await Assert.That(Timestamp.FromPath(path).Expiry).IsNull();
 
             filePair.SetExpiry(DateTimeOffset.MinValue);
             var expiry = Timestamp.FromPath(path).Expiry;
-            NotNull(expiry);
-            True(expiry < DateTimeOffset.UtcNow);
+            await Assert.That(expiry).IsNotNull();
+            await Assert.That(expiry < DateTimeOffset.UtcNow).IsTrue();
         }
         finally
         {

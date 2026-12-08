@@ -111,11 +111,21 @@ class CacheSession(CacheStore store, bool staleIfError, bool cache404 = false, i
     }
 
     // No expiry (null) means no freshness information, so revalidate
-    bool IsFresh(FilePair existingFile, Timestamp timestamp, DateTimeOffset now) =>
-        !alwaysRevalidate &&
-        (timestamp.Expiry > now ||
-        (minFreshness != null &&
-         File.GetCreationTimeUtc(existingFile.Content) + minFreshness > now));
+    bool IsFresh(FilePair existingFile, Timestamp timestamp, DateTimeOffset now)
+    {
+        if (alwaysRevalidate)
+        {
+            return false;
+        }
+
+        if (timestamp.Expiry > now)
+        {
+            return true;
+        }
+
+        return minFreshness != null &&
+               existingFile.GetStoredTime() + minFreshness > now;
+    }
 
     async Task<(bool stored, FilePair? file)> HandleCacheStatusAsync(
         HttpResponseMessage response, FilePair existingFile, Uri uri, Cancel cancel)

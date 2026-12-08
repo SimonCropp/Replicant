@@ -1,7 +1,5 @@
 // ReSharper disable ShortLivedHttpClient
 
-[TestFixture]
-[Parallelizable(ParallelScope.Children)]
 public class RevalidationTests
 {
     static string root = Path.Combine(Path.GetTempPath(), "ReplicantRevalidationTests");
@@ -9,8 +7,8 @@ public class RevalidationTests
     static string CachePath([CallerMemberName] string name = "") =>
         Path.Combine(root, name);
 
-    [OneTimeTearDown]
-    public void Cleanup()
+    [After(Class)]
+    public static void Cleanup()
     {
         if (Directory.Exists(root))
         {
@@ -35,24 +33,24 @@ public class RevalidationTests
         using var client = new HttpClient(handler);
         var uri = "http://example.com/changed-etag";
 
-        AreEqual("content1", await client.GetStringAsync(uri));
-        AreEqual("content1", await client.GetStringAsync(uri));
+        await Assert.That(await client.GetStringAsync(uri)).IsEqualTo("content1");
+        await Assert.That(await client.GetStringAsync(uri)).IsEqualTo("content1");
 
         server.Etag = "W/\"l2\"";
         server.Content = "content2";
 
-        AreEqual("content2", await client.GetStringAsync(uri));
-        AreEqual("content2", await client.GetStringAsync(uri));
-        AreEqual("content2", await client.GetStringAsync(uri));
+        await Assert.That(await client.GetStringAsync(uri)).IsEqualTo("content2");
+        await Assert.That(await client.GetStringAsync(uri)).IsEqualTo("content2");
+        await Assert.That(await client.GetStringAsync(uri)).IsEqualTo("content2");
 
-        CollectionAssert.AreEqual(
-            new[] {null, "W/\"l1\"", "W/\"l1\"", "W/\"l2\"", "W/\"l2\""},
-            server.SentIfNoneMatch);
-        CollectionAssert.AreEqual(
-            new[] {HttpStatusCode.OK, HttpStatusCode.NotModified, HttpStatusCode.OK, HttpStatusCode.NotModified, HttpStatusCode.NotModified},
-            server.Statuses);
-        AreEqual(1, Directory.GetFiles(path, "*.bin").Length);
-        AreEqual(1, Directory.GetFiles(path, "*.json").Length);
+        await Assert.That(server.SentIfNoneMatch)
+            .IsEquivalentTo(new[] { null, "W/\"l1\"", "W/\"l1\"", "W/\"l2\"", "W/\"l2\"" }, CollectionOrdering.Matching);
+        await Assert.That(server.Statuses)
+            .IsEquivalentTo(
+                new[] { HttpStatusCode.OK, HttpStatusCode.NotModified, HttpStatusCode.OK, HttpStatusCode.NotModified, HttpStatusCode.NotModified },
+                CollectionOrdering.Matching);
+        await Assert.That(Directory.GetFiles(path, "*.bin")).HasSingleItem();
+        await Assert.That(Directory.GetFiles(path, "*.json")).HasSingleItem();
     }
 
     [Test]
@@ -64,17 +62,16 @@ public class RevalidationTests
         using var client = new HttpClient(handler);
         var uri = "http://example.com/etag-no-expiry";
 
-        AreEqual("one", await client.GetStringAsync(uri));
-        AreEqual("one", await client.GetStringAsync(uri));
+        await Assert.That(await client.GetStringAsync(uri)).IsEqualTo("one");
+        await Assert.That(await client.GetStringAsync(uri)).IsEqualTo("one");
 
         server.Etag = "\"v2\"";
         server.Content = "two";
 
-        AreEqual("two", await client.GetStringAsync(uri));
+        await Assert.That(await client.GetStringAsync(uri)).IsEqualTo("two");
 
-        CollectionAssert.AreEqual(
-            new[] {null, "\"v1\"", "\"v1\""},
-            server.SentIfNoneMatch);
+        await Assert.That(server.SentIfNoneMatch)
+            .IsEquivalentTo(new[] { null, "\"v1\"", "\"v1\"" }, CollectionOrdering.Matching);
     }
 
     [Test]
@@ -92,35 +89,34 @@ public class RevalidationTests
         using var client = new HttpClient(handler);
         var uri = "http://example.com/no-cache";
 
-        AreEqual("one", await client.GetStringAsync(uri));
+        await Assert.That(await client.GetStringAsync(uri)).IsEqualTo("one");
         // 304 carries no-cache too, and must not replace the cached content
-        AreEqual("one", await client.GetStringAsync(uri));
-        AreEqual("one", await client.GetStringAsync(uri));
+        await Assert.That(await client.GetStringAsync(uri)).IsEqualTo("one");
+        await Assert.That(await client.GetStringAsync(uri)).IsEqualTo("one");
 
         server.Etag = "\"v2\"";
         server.Content = "two";
 
-        AreEqual("two", await client.GetStringAsync(uri));
+        await Assert.That(await client.GetStringAsync(uri)).IsEqualTo("two");
 
-        CollectionAssert.AreEqual(
-            new[] {null, "\"v1\"", "\"v1\"", "\"v1\""},
-            server.SentIfNoneMatch);
+        await Assert.That(server.SentIfNoneMatch)
+            .IsEquivalentTo(new[] { null, "\"v1\"", "\"v1\"", "\"v1\"" }, CollectionOrdering.Matching);
     }
 
     [Test]
-    public void InvalidExpires_IsParsedAsMinValue()
+    [Arguments("-1")]
+    [Arguments("0")]
+    public async Task InvalidExpires_IsParsedAsMinValue(string value)
     {
-        foreach (var value in new[] {"-1", "0"})
-        {
-            using var content = new StringContent("");
-            content.Headers.TryAddWithoutValidation("Expires", value);
-            AreEqual(DateTimeOffset.MinValue, content.Headers.Expires);
-        }
+        using var content = new StringContent("");
+        content.Headers.TryAddWithoutValidation("Expires", value);
+        await Assert.That(content.Headers.Expires).IsEqualTo(DateTimeOffset.MinValue);
     }
 
-    [TestCase("-1", false)]
-    [TestCase("0", false)]
-    [TestCase("-1", true)]
+    [Test]
+    [Arguments("-1", false)]
+    [Arguments("0", false)]
+    [Arguments("-1", true)]
     public async Task InvalidExpires_Revalidates(string expires, bool noCache)
     {
         var path = CachePath($"InvalidExpires_{expires}_{noCache}");
@@ -140,16 +136,15 @@ public class RevalidationTests
         using var client = new HttpClient(handler);
         var uri = "http://example.com/invalid-expires";
 
-        AreEqual("one", await client.GetStringAsync(uri));
+        await Assert.That(await client.GetStringAsync(uri)).IsEqualTo("one");
 
         server.Etag = "\"v2\"";
         server.Content = "two";
 
-        AreEqual("two", await client.GetStringAsync(uri));
+        await Assert.That(await client.GetStringAsync(uri)).IsEqualTo("two");
 
-        CollectionAssert.AreEqual(
-            new[] {null, "\"v1\""},
-            server.SentIfNoneMatch);
+        await Assert.That(server.SentIfNoneMatch)
+            .IsEquivalentTo(new[] { null, "\"v1\"" }, CollectionOrdering.Matching);
     }
 
     [Test]
@@ -164,16 +159,16 @@ public class RevalidationTests
         using var client = new HttpClient(handler);
         var uri = "http://example.com/heuristic";
 
-        AreEqual("one", await client.GetStringAsync(uri));
+        await Assert.That(await client.GetStringAsync(uri)).IsEqualTo("one");
         server.Content = "two";
         // 10% of 5 days = 12 hours, so still fresh
-        AreEqual("one", await client.GetStringAsync(uri));
+        await Assert.That(await client.GetStringAsync(uri)).IsEqualTo("one");
 
-        AreEqual(1, server.SentIfNoneMatch.Count);
+        await Assert.That(server.SentIfNoneMatch).HasSingleItem();
 
         var expiry = Timestamp.FromPath(Directory.GetFiles(path, "*.bin").Single()).Expiry!.Value;
         var expected = DateTimeOffset.UtcNow.AddHours(12);
-        True(Math.Abs((expiry - expected).TotalMinutes) < 1, $"expiry {expiry:O} expected about {expected:O}");
+        await Assert.That(expiry).IsEqualTo(expected).Within(TimeSpan.FromMinutes(1));
     }
 
     [Test]
@@ -190,7 +185,7 @@ public class RevalidationTests
         await client.GetStringAsync("http://example.com/heuristic-cap");
 
         var expiry = Timestamp.FromPath(Directory.GetFiles(path, "*.bin").Single()).Expiry!.Value;
-        True(expiry <= DateTimeOffset.UtcNow.AddDays(1).AddMinutes(1), $"expiry {expiry:O}");
+        await Assert.That(expiry).IsLessThanOrEqualTo(DateTimeOffset.UtcNow.AddDays(1).AddMinutes(1));
     }
 
     [Test]
@@ -217,17 +212,16 @@ public class RevalidationTests
         using var client = new HttpClient(handler);
         var uri = "http://example.com/always-revalidate";
 
-        AreEqual("one", await client.GetStringAsync(uri));
-        AreEqual("one", await client.GetStringAsync(uri));
+        await Assert.That(await client.GetStringAsync(uri)).IsEqualTo("one");
+        await Assert.That(await client.GetStringAsync(uri)).IsEqualTo("one");
 
         server.Etag = "\"v2\"";
         server.Content = "two";
 
-        AreEqual("two", await client.GetStringAsync(uri));
+        await Assert.That(await client.GetStringAsync(uri)).IsEqualTo("two");
 
-        CollectionAssert.AreEqual(
-            new[] {null, "\"v1\"", "\"v1\""},
-            server.SentIfNoneMatch);
+        await Assert.That(server.SentIfNoneMatch)
+            .IsEquivalentTo(new[] { null, "\"v1\"", "\"v1\"" }, CollectionOrdering.Matching);
     }
 
     [Test]
@@ -244,9 +238,9 @@ public class RevalidationTests
 
         using var result = await cache.DownloadAsync("http://test/always");
 
-        True(result.Revalidated);
-        AreEqual("content", await result.AsStringAsync(default));
-        AreEqual(1, mock.Requests.Count);
+        await Assert.That(result.Revalidated).IsTrue();
+        await Assert.That(await result.AsStringAsync(default)).IsEqualTo("content");
+        await Assert.That(mock.Requests).HasSingleItem();
     }
 
     class FakeServer(string? etag, string content) :
