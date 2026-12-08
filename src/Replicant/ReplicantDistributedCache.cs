@@ -14,8 +14,9 @@ public class ReplicantDistributedCache :
     string directory;
     int maxEntries;
     Timer timer;
+    TimeSpan purgeInterval;
 
-    static TimeSpan purgeInterval = TimeSpan.FromMinutes(10);
+    static TimeSpan defaultPurgeInterval = TimeSpan.FromMinutes(10);
     static TimeSpan ignoreTimeSpan = TimeSpan.FromMilliseconds(-1);
 
     /// <summary>
@@ -23,7 +24,12 @@ public class ReplicantDistributedCache :
     /// </summary>
     /// <param name="directory">The directory to store cache files.</param>
     /// <param name="maxEntries">The maximum entries to store in the cache.</param>
-    public ReplicantDistributedCache(string directory, int maxEntries = 1000)
+    public ReplicantDistributedCache(string directory, int maxEntries = 1000) :
+        this(directory, maxEntries, defaultPurgeInterval)
+    {
+    }
+
+    internal ReplicantDistributedCache(string directory, int maxEntries, TimeSpan purgeInterval)
     {
         Guard.AgainstNullOrEmpty(directory, nameof(directory));
         if (maxEntries < 100)
@@ -41,7 +47,9 @@ public class ReplicantDistributedCache :
 
         this.maxEntries = maxEntries;
         Directory.CreateDirectory(this.directory);
-        timer = new(_ => PauseAndPurge(), null, ignoreTimeSpan, purgeInterval);
+        this.purgeInterval = purgeInterval;
+        // One shot: the callback schedules the next purge once it finishes, so purges never overlap.
+        timer = new(_ => PurgeAndReschedule(), null, purgeInterval, ignoreTimeSpan);
     }
 
     /// <inheritdoc/>
@@ -357,17 +365,26 @@ public class ReplicantDistributedCache :
         }
     }
 
-    void PauseAndPurge()
+    // Runs on a thread pool thread, where an unhandled exception would end the process.
+    void PurgeAndReschedule()
     {
-        timer.Change(ignoreTimeSpan, ignoreTimeSpan);
         try
         {
             PurgeExpired();
             PurgeOld();
         }
-        finally
+        catch (Exception exception)
+        {
+            HttpCache.LogError($"Could not purge distributed cache. Directory: {directory}. Error: {exception.Message}");
+        }
+
+        try
         {
             timer.Change(purgeInterval, ignoreTimeSpan);
+        }
+        catch (ObjectDisposedException)
+        {
+            // Disposed while purging
         }
     }
 
