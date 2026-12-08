@@ -130,6 +130,64 @@ public class CachingHandlerTests
         await Assert.That(content2).IsEqualTo("original content");
     }
 
+    // Answers 304 when If-None-Match matches its current ETag, otherwise 200 with content
+    // that expires at once, so every request revalidates.
+    class EtagServer : HttpMessageHandler
+    {
+        public string Etag = "\"v1\"";
+        public List<string?> IfNoneMatchSent = [];
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, Cancel cancel)
+        {
+            var ifNoneMatch = request.Headers.IfNoneMatch.SingleOrDefault()?.Tag;
+            IfNoneMatchSent.Add(ifNoneMatch);
+            if (ifNoneMatch == Etag)
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotModified)
+                {
+                    Content = new StringContent("")
+                });
+            }
+
+            var response = new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent($"content {Etag}")
+            };
+            response.Headers.ETag = EntityTagHeaderValue.Parse(Etag);
+            response.Headers.CacheControl = new()
+            {
+                MaxAge = TimeSpan.Zero
+            };
+            return Task.FromResult(response);
+        }
+    }
+
+    [Test]
+    public async Task ContentChange_RevalidatesWithNewestCopy()
+    {
+        var path = CachePath();
+        var server = new EtagServer();
+        using var handler = new ReplicantHandler(path, server);
+        using var client = new HttpClient(handler);
+        var uri = "http://example.com/changing";
+
+        await Assert.That(await client.GetStringAsync(uri)).IsEqualTo("content \"v1\"");
+
+        server.Etag = "\"v2\"";
+        await Assert.That(await client.GetStringAsync(uri)).IsEqualTo("content \"v2\"");
+
+        // The v2 copy replaces the v1 copy, rather than sitting beside it
+        await Assert.That(Directory.GetFiles(path, "*.bin")).HasSingleItem();
+
+        // Later requests revalidate the v2 copy, so the server answers 304 instead of resending
+        await Assert.That(await client.GetStringAsync(uri)).IsEqualTo("content \"v2\"");
+        await Assert.That(await client.GetStringAsync(uri)).IsEqualTo("content \"v2\"");
+
+        await Assert.That(server.IfNoneMatchSent)
+            .IsEquivalentTo(new[] { null, "\"v1\"", "\"v2\"", "\"v2\"" }, CollectionOrdering.Matching);
+        await Assert.That(Directory.GetFiles(path, "*.bin")).HasSingleItem();
+    }
+
     [Test]
     public async Task NoStore()
     {
