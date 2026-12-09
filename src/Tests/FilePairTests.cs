@@ -58,7 +58,7 @@
     }
 
     [Test]
-    public async Task SetExpiry_ShouldSetMinFileDate_WhenExpiryIsBeforeMinFileDate()
+    public async Task SetExpiry_ShouldSetExpiredFileDate_WhenExpiryIsBeforeMinFileDate()
     {
         // Arrange
         var path = Path.GetTempFileName();
@@ -71,7 +71,8 @@
 
             // Assert
             var actualDate = File.GetLastWriteTimeUtc(path);
-            await Assert.That(FileEx.IsNoExpiry(actualDate)).IsTrue();
+            await Assert.That(actualDate).IsEqualTo(FileEx.ExpiredFileDate);
+            await Assert.That(FileEx.IsNoExpiry(actualDate)).IsFalse();
         }
         finally
         {
@@ -120,15 +121,41 @@
             // Date before Win32 FileTime epoch (1601-01-01)
             var invalidDate = new DateTimeOffset(1600, 1, 1, 0, 0, 0, TimeSpan.Zero);
 
-            // Should not throw - should fall back to MinFileDate
+            // Should not throw - should fall back to ExpiredFileDate
             filePair.SetExpiry(invalidDate);
 
             var actualDate = File.GetLastWriteTimeUtc(path);
-            await Assert.That(FileEx.IsNoExpiry(actualDate)).IsTrue();
+            await Assert.That(actualDate).IsEqualTo(FileEx.ExpiredFileDate);
+            await Assert.That(FileEx.IsNoExpiry(actualDate)).IsFalse();
         }
         finally
         {
             File.Delete(path);
+        }
+    }
+
+    [Test]
+    public async Task SetExpiry_NoExpiryAndAlreadyExpired_AreDistinguishable()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            var path = Path.Combine(directory, "92cb8761e3e5246f873da524f438f95468eb3d36_2021-03-22T095023_.bin");
+            await File.WriteAllTextAsync(path, "");
+            var filePair = new FilePair(path, "");
+
+            filePair.SetExpiry(null);
+            await Assert.That(Timestamp.FromPath(path).Expiry).IsNull();
+
+            filePair.SetExpiry(DateTimeOffset.MinValue);
+            var expiry = Timestamp.FromPath(path).Expiry;
+            await Assert.That(expiry).IsNotNull();
+            await Assert.That(expiry < DateTimeOffset.UtcNow).IsTrue();
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
         }
     }
 }

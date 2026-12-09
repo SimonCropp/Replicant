@@ -1,7 +1,31 @@
 ﻿static class DeriveCacheStatus
 {
-    public static CacheStatus GetCacheStatus(this HttpResponseMessage response, bool staleIfError, bool cache404)
+    public static CacheStatus GetCacheStatus(this HttpResponseMessage response, bool staleIfError, bool cache404, bool throwOnError = true)
     {
+        // Checked before no-store and no-cache: a 304 confirms the cached content, it does not replace it
+        if (response.IsNotModified())
+        {
+            return CacheStatus.Hit;
+        }
+
+        // Checked before no-store and no-cache: an error response must not be stored as content,
+        // and staleIfError applies whatever cache directives the error response carries
+        if (!response.IsSuccessStatusCode &&
+            (!cache404 || response.StatusCode != HttpStatusCode.NotFound))
+        {
+            if (staleIfError)
+            {
+                return CacheStatus.UseStaleDueToError;
+            }
+
+            if (!throwOnError)
+            {
+                return CacheStatus.Error;
+            }
+
+            response.EnsureSuccess();
+        }
+
         if (response.IsNoStore())
         {
             return CacheStatus.NoStore;
@@ -10,26 +34,6 @@
         if (response.IsNoCache())
         {
             return CacheStatus.Revalidate;
-        }
-
-        if (response.IsNotModified())
-        {
-            return CacheStatus.Hit;
-        }
-
-        if (!response.IsSuccessStatusCode)
-        {
-            if (cache404 && response.StatusCode == HttpStatusCode.NotFound)
-            {
-                return CacheStatus.Stored;
-            }
-
-            if (staleIfError)
-            {
-                return CacheStatus.UseStaleDueToError;
-            }
-
-            response.EnsureSuccess();
         }
 
         return CacheStatus.Stored;

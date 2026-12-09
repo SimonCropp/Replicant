@@ -63,7 +63,8 @@ public class CachingHandlerTests
         var inner = new MockHttpMessageHandler(
             new HttpResponseMessage(HttpStatusCode.OK)
             {
-                Content = new StringContent("hello")
+                Content = new StringContent("hello"),
+                Headers = { CacheControl = CacheHeaders.OneDay }
             });
         using var handler = new ReplicantHandler(path, inner);
         using var client = new HttpClient(handler);
@@ -86,7 +87,8 @@ public class CachingHandlerTests
         var inner = new MockHttpMessageHandler(
             new HttpResponseMessage(HttpStatusCode.OK)
             {
-                Content = new StringContent("")
+                Content = new StringContent(""),
+                Headers = { CacheControl = CacheHeaders.OneDay }
             });
         using var handler = new ReplicantHandler(path, inner);
         using var client = new HttpClient(handler);
@@ -328,7 +330,8 @@ public class CachingHandlerTests
                 () => new MockHttpMessageHandler(
                     new HttpResponseMessage(HttpStatusCode.OK)
                     {
-                        Content = new StringContent("factory content")
+                        Content = new StringContent("factory content"),
+                        Headers = { CacheControl = CacheHeaders.OneDay }
                     }))
             .AddHttpMessageHandler(
                 p => new ReplicantHandler(p.GetRequiredService<ReplicantCache>()));
@@ -360,7 +363,8 @@ public class CachingHandlerTests
                 () => new MockHttpMessageHandler(
                     new HttpResponseMessage(HttpStatusCode.OK)
                     {
-                        Content = new StringContent("shared content")
+                        Content = new StringContent("shared content"),
+                        Headers = { CacheControl = CacheHeaders.OneDay }
                     }))
             .AddHttpMessageHandler(
                 p => new ReplicantHandler(p.GetRequiredService<ReplicantCache>()));
@@ -506,7 +510,8 @@ public class CachingHandlerTests
         var inner = new MockHttpMessageHandler(
             new HttpResponseMessage(HttpStatusCode.NotFound)
             {
-                Content = new StringContent("not found")
+                Content = new StringContent("not found"),
+                Headers = { CacheControl = CacheHeaders.OneDay }
             });
         using var handler = new ReplicantHandler(path, inner, cache404: true);
         using var client = new HttpClient(handler);
@@ -528,18 +533,160 @@ public class CachingHandlerTests
     }
 
     [Test]
-    public async Task Cache404_Disabled_Throws()
+    public async Task Cache404_Disabled_ReturnsResponse()
     {
         var path = CachePath();
         var inner = new MockHttpMessageHandler(
             new HttpResponseMessage(HttpStatusCode.NotFound)
             {
-                Content = new StringContent("not found")
+                Content = new StringContent("not found"),
+                Headers = { CacheControl = CacheHeaders.OneDay }
             });
         using var handler = new ReplicantHandler(path, inner);
         using var client = new HttpClient(handler);
 
-        await Assert.That(() => (Task) client.GetAsync("http://example.com/missing404")).ThrowsExactly<HttpRequestException>();
+        using var response = await client.GetAsync("http://example.com/missing404");
+        await Assert.That(response.StatusCode).IsEqualTo(HttpStatusCode.NotFound);
+        await Assert.That(await response.Content.ReadAsStringAsync()).IsEqualTo("not found");
+        await Assert.That(Directory.GetFiles(path, "*.bin")).IsEmpty();
+    }
+
+    [Test]
+    public async Task NonSuccess_ReturnsResponseWithHeaders()
+    {
+        var path = CachePath();
+        var tooMany = new HttpResponseMessage(HttpStatusCode.TooManyRequests)
+        {
+            Content = new StringContent("slow down")
+        };
+        tooMany.Headers.RetryAfter = new(TimeSpan.FromSeconds(30));
+        tooMany.Headers.TryAddWithoutValidation("X-RateLimit-Remaining", "0");
+        var inner = new MockHttpMessageHandler(tooMany);
+        using var handler = new ReplicantHandler(path, inner);
+        using var client = new HttpClient(handler);
+
+        using var response = await client.GetAsync("http://example.com/rate-limited");
+
+        await Assert.That(response.StatusCode).IsEqualTo(HttpStatusCode.TooManyRequests);
+        await Assert.That(response.Headers.RetryAfter!.Delta).IsEqualTo(TimeSpan.FromSeconds(30));
+        await Assert.That(response.Headers.GetValues("X-RateLimit-Remaining").Single()).IsEqualTo("0");
+        await Assert.That(await response.Content.ReadAsStringAsync()).IsEqualTo("slow down");
+        await Assert.That(Directory.GetFiles(path, "*.bin")).IsEmpty();
+    }
+
+    [Test]
+    public async Task NonSuccess_Sync_ReturnsResponse()
+    {
+        var path = CachePath();
+        var inner = new SyncHandler(
+            new HttpResponseMessage(HttpStatusCode.Forbidden)
+            {
+                Content = new StringContent("forbidden")
+            });
+        using var handler = new ReplicantHandler(path, inner);
+        using var client = new HttpClient(handler);
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, "http://example.com/forbidden-sync");
+        using var response = client.Send(request);
+
+        await Assert.That(response.StatusCode).IsEqualTo(HttpStatusCode.Forbidden);
+        await Assert.That(Directory.GetFiles(path, "*.bin")).IsEmpty();
+    }
+
+    [Test]
+    public async Task Revalidation_NonSuccess_ReturnsResponse_KeepsCachedEntry()
+    {
+        var path = CachePath();
+        var unauthorized = new HttpResponseMessage(HttpStatusCode.Unauthorized)
+        {
+            Content = new StringContent("")
+        };
+        unauthorized.Headers.WwwAuthenticate.Add(new("Bearer"));
+        var inner = new MockHttpMessageHandler(
+            new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("cached")
+            },
+            unauthorized);
+        using var handler = new ReplicantHandler(path, inner);
+        using var client = new HttpClient(handler);
+        var uri = "http://example.com/revalidate-401";
+
+        await Assert.That(await client.GetStringAsync(uri)).IsEqualTo("cached");
+
+        using var response = await client.GetAsync(uri);
+
+        await Assert.That(response.StatusCode).IsEqualTo(HttpStatusCode.Unauthorized);
+        await Assert.That(response.Headers.WwwAuthenticate.Single().Scheme).IsEqualTo("Bearer");
+        await Assert.That(Directory.GetFiles(path, "*.bin")).HasSingleItem();
+    }
+
+    [Test]
+    public async Task Revalidation_NonSuccessWithNoCache_NotStored()
+    {
+        var path = CachePath();
+        var inner = new MockHttpMessageHandler(
+            new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("cached")
+            },
+            new HttpResponseMessage(HttpStatusCode.Unauthorized)
+            {
+                Content = new StringContent("denied"),
+                Headers = { CacheControl = new() { NoCache = true } }
+            },
+            new HttpResponseMessage(HttpStatusCode.NotModified)
+            {
+                Content = new StringContent("")
+            });
+        using var handler = new ReplicantHandler(path, inner);
+        using var client = new HttpClient(handler);
+        var uri = "http://example.com/revalidate-401-no-cache";
+
+        await Assert.That(await client.GetStringAsync(uri)).IsEqualTo("cached");
+
+        using (var response = await client.GetAsync(uri))
+        {
+            await Assert.That(response.StatusCode).IsEqualTo(HttpStatusCode.Unauthorized);
+        }
+
+        // The 401 must not have replaced the cached entry
+        await Assert.That(await client.GetStringAsync(uri)).IsEqualTo("cached");
+    }
+
+    [Test]
+    public async Task Revalidation_NonSuccess_WithStaleIfError_ReturnsStale()
+    {
+        var path = CachePath();
+        var inner = new MockHttpMessageHandler(
+            new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("cached")
+            },
+            new HttpResponseMessage(HttpStatusCode.TooManyRequests)
+            {
+                Content = new StringContent("")
+            });
+        using var handler = new ReplicantHandler(path, inner, staleIfError: true);
+        using var client = new HttpClient(handler);
+        var uri = "http://example.com/revalidate-429-stale";
+
+        await Assert.That(await client.GetStringAsync(uri)).IsEqualTo("cached");
+
+        using var response = await client.GetAsync(uri);
+
+        await Assert.That(response.StatusCode).IsEqualTo(HttpStatusCode.OK);
+        await Assert.That(await response.Content.ReadAsStringAsync()).IsEqualTo("cached");
+    }
+
+    class SyncHandler(HttpResponseMessage response) :
+        HttpMessageHandler
+    {
+        protected override HttpResponseMessage Send(HttpRequestMessage request, Cancel cancel) =>
+            response;
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, Cancel cancel) =>
+            Task.FromResult(response);
     }
 
     [Test]
@@ -549,7 +696,8 @@ public class CachingHandlerTests
         var inner = new MockHttpMessageHandler(
             new HttpResponseMessage(HttpStatusCode.NotFound)
             {
-                Content = new StringContent("not found")
+                Content = new StringContent("not found"),
+                Headers = { CacheControl = CacheHeaders.OneDay }
             });
         using var handler = new ReplicantHandler(path, inner, cache404: true);
         using var client = new HttpClient(handler);
@@ -570,7 +718,8 @@ public class CachingHandlerTests
         var inner = new MockHttpMessageHandler(
             new HttpResponseMessage(HttpStatusCode.NotFound)
             {
-                Content = new StringContent("not found")
+                Content = new StringContent("not found"),
+                Headers = { CacheControl = CacheHeaders.OneDay }
             });
         using var handler = new ReplicantHandler(path, inner, cache404: true);
         using var client = new HttpClient(handler);
@@ -591,7 +740,8 @@ public class CachingHandlerTests
         var inner = new MockHttpMessageHandler(
             new HttpResponseMessage(HttpStatusCode.OK)
             {
-                Content = new StringContent("ok")
+                Content = new StringContent("ok"),
+                Headers = { CacheControl = CacheHeaders.OneDay }
             });
         using var handler = new ReplicantHandler(path, inner, cache404: true);
         using var client = new HttpClient(handler);
@@ -666,6 +816,37 @@ public class CachingHandlerTests
         // Second request: both server expiry and minFreshness elapsed, revalidates
         var content2 = await client.GetStringAsync("http://example.com/minfreshstale");
         await Assert.That(content2).IsEqualTo("updated content");
+    }
+
+    [Test]
+    public async Task AddReplicantCaching_MinFreshness_SkipsRevalidation()
+    {
+        var path = CachePath();
+        var services = new ServiceCollection();
+        services.AddReplicantCache(path);
+        services.AddHttpClient("CachedClient")
+            .ConfigurePrimaryHttpMessageHandler(
+                () => new MockHttpMessageHandler(
+                    new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent("original content")
+                    },
+                    // If revalidation happens, this would change the content
+                    new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent("updated content")
+                    }))
+            .AddReplicantCaching(minFreshness: TimeSpan.FromHours(1));
+
+        await using var provider = services.BuildServiceProvider();
+        var factory = provider.GetRequiredService<IHttpClientFactory>();
+        using var client = factory.CreateClient("CachedClient");
+        var uri = "http://example.com/factory-minfresh";
+
+        await Assert.That(await client.GetStringAsync(uri)).IsEqualTo("original content");
+
+        // No expiry headers, so without minFreshness this would revalidate
+        await Assert.That(await client.GetStringAsync(uri)).IsEqualTo("original content");
     }
 
     [Test]

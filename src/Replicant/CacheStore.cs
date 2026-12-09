@@ -214,6 +214,69 @@ class CacheStore
         return response;
     }
 
+    // A 304 freshens the stored response https://www.rfc-editor.org/rfc/rfc9111#name-freshening-stored-responses
+    // The expiry is recomputed from the stored headers, updated with any the 304 carries. Only the expiry is
+    // written: the meta file's write time records when the entry was stored, so the meta file is not rewritten.
+    public static void RefreshExpiry(FilePair file, HttpResponseMessage notModified)
+    {
+        try
+        {
+            using var stored = new HttpResponseMessage
+            {
+                Content = new ByteArrayContent([])
+            };
+            MetaData.ApplyToResponse(file.Meta, stored);
+            file.SetExpiry(GetRefreshedExpiry(stored, notModified));
+        }
+        catch (Exception exception)
+        {
+            LogRefreshFailure(file, exception);
+        }
+    }
+
+    public static async Task RefreshExpiryAsync(FilePair file, HttpResponseMessage notModified)
+    {
+        try
+        {
+            using var stored = new HttpResponseMessage
+            {
+                Content = new ByteArrayContent([])
+            };
+            await MetaData.ApplyToResponseAsync(file.Meta, stored);
+            file.SetExpiry(GetRefreshedExpiry(stored, notModified));
+        }
+        catch (Exception exception)
+        {
+            LogRefreshFailure(file, exception);
+        }
+    }
+
+    static DateTimeOffset? GetRefreshedExpiry(HttpResponseMessage stored, HttpResponseMessage notModified)
+    {
+        ReplaceHeaders(stored.Headers, notModified.Headers);
+        // ReSharper disable once ConditionIsAlwaysTrueOrFalseAccordingToNullableAPIContract
+        if (notModified.Content != null)
+        {
+            ReplaceHeaders(stored.Content.Headers, notModified.Content.Headers);
+        }
+
+        return stored.GetExpiry(DateTimeOffset.UtcNow);
+    }
+
+    static void ReplaceHeaders(HttpHeaders target, HttpHeaders source)
+    {
+        foreach (var header in source)
+        {
+            target.Remove(header.Key);
+            target.TryAddWithoutValidation(header.Key, header.Value);
+        }
+    }
+
+    // Failing to refresh the expiry must not fail the request that the 304 confirmed.
+    // The entry stays expired, so the next use revalidates again.
+    static void LogRefreshFailure(FilePair file, Exception exception) =>
+        HttpCache.LogError($"Could not refresh expiry. Path: {file.Content}. Error: {exception.Message}");
+
     public static bool ShouldReturnStaleIfError(bool staleIfError, Exception exception, Cancel cancel) =>
         (
             exception is HttpRequestException ||
