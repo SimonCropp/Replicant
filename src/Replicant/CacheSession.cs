@@ -134,6 +134,13 @@ class CacheSession(CacheStore store, bool staleIfError, bool cache404 = false, i
         switch (status)
         {
             case CacheStatus.Hit:
+            {
+                using (response)
+                {
+                    await CacheStore.RefreshExpiryAsync(existingFile, response);
+                    return (false, existingFile);
+                }
+            }
             case CacheStatus.UseStaleDueToError:
             {
                 response.Dispose();
@@ -167,6 +174,13 @@ class CacheSession(CacheStore store, bool staleIfError, bool cache404 = false, i
         switch (status)
         {
             case CacheStatus.Hit:
+            {
+                using (response)
+                {
+                    CacheStore.RefreshExpiry(existingFile, response);
+                    return (false, existingFile);
+                }
+            }
             case CacheStatus.UseStaleDueToError:
             {
                 response.Dispose();

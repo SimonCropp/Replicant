@@ -117,15 +117,16 @@
             return DateTimeOffset.MinValue;
         }
 
+        // max-age takes precedence over Expires https://www.rfc-editor.org/rfc/rfc9111#name-calculating-freshness-lifet
+        if (cacheControl?.MaxAge != null)
+        {
+            return now.Add(cacheControl.MaxAge.Value);
+        }
+
         // An invalid Expires (e.g. "-1" or "0") is returned as MinValue, which means already expired
         if (contentHeaders.Expires != null)
         {
             return contentHeaders.Expires.Value;
-        }
-
-        if (cacheControl?.MaxAge != null)
-        {
-            return now.Add(cacheControl.MaxAge.Value);
         }
 
         // Heuristic freshness https://www.rfc-editor.org/rfc/rfc9111#heuristic.freshness

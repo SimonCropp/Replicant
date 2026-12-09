@@ -576,6 +576,8 @@ graph TD
     IsNoCache{Cache-Control:<br/>no-cache?}
     StoreRevalidate[Store response<br/>always revalidate next time]
     IsNotModified{HTTP 304<br/>Not Modified?}
+    RefreshExpiry[Refresh expiry from<br/>stored and 304 headers]
+    IsAlwaysRevalidate{alwaysRevalidate<br/>enabled?}
     IsSuccessRevalidate{HTTP 2xx?}
     Is404Revalidate{HTTP 404?}
     IsCache404Revalidate{cache404<br/>enabled?}
@@ -595,32 +597,35 @@ graph TD
     IsNoStoreNew -->|Yes| ReturnDirect
     IsNoStoreNew -->|No| Store
     Store --> ReturnCached
-    CacheExists -->|Yes| IsExpired
+    CacheExists -->|Yes| IsAlwaysRevalidate
+    IsAlwaysRevalidate -->|Yes| SendConditional
+    IsAlwaysRevalidate -->|No| IsExpired
     IsExpired -->|Not expired| CacheHit
     IsExpired -->|Expired| IsMinFresh
-    IsMinFresh{minFreshness set<br/>and file created<br/>within window?}
+    IsMinFresh{minFreshness set<br/>and entry stored<br/>within window?}
     IsMinFresh -->|Yes| CacheHit
     IsMinFresh -->|No| SendConditional
     SendConditional --> IsNetworkError
     IsNetworkError -->|Yes| IsStaleIfError
     IsStaleIfError -->|Yes| ReturnStale
     IsStaleIfError -->|No| ThrowException
-    IsNetworkError -->|No| IsNoStore
-    IsNoStore -->|Yes| ReturnDirect
-    IsNoStore -->|No| IsNoCache
-    IsNoCache -->|Yes| StoreRevalidate
-    StoreRevalidate --> ReturnCached
-    IsNoCache -->|No| IsNotModified
-    IsNotModified -->|Yes| CacheHit
+    IsNetworkError -->|No| IsNotModified
+    IsNotModified -->|Yes| RefreshExpiry
+    RefreshExpiry --> CacheHit
     IsNotModified -->|No| IsSuccessRevalidate
-    IsSuccessRevalidate -->|Yes| Store
+    IsSuccessRevalidate -->|Yes| IsNoStore
     IsSuccessRevalidate -->|No| Is404Revalidate
     Is404Revalidate -->|Yes| IsCache404Revalidate
-    IsCache404Revalidate -->|Yes| Store
+    IsCache404Revalidate -->|Yes| IsNoStore
     IsCache404Revalidate -->|No| IsStaleIfErrorRevalidate
     Is404Revalidate -->|No| IsStaleIfErrorRevalidate
     IsStaleIfErrorRevalidate -->|Yes| ReturnStale
     IsStaleIfErrorRevalidate -->|No| ThrowException
+    IsNoStore -->|Yes| ReturnDirect
+    IsNoStore -->|No| IsNoCache
+    IsNoCache -->|Yes| StoreRevalidate
+    StoreRevalidate --> ReturnCached
+    IsNoCache -->|No| Store
 ```
 
 ### How expiry is determined
@@ -628,8 +633,8 @@ graph TD
 When storing a response, the cache expiry is derived from response headers in this order:
 
  1. `Cache-Control: no-cache` — already expired (revalidate on every use)
- 2. `Expires` header — used as the absolute expiry time. An invalid value (e.g. `-1` or `0`) means already expired
- 3. `Cache-Control: max-age` — expiry = now + max-age
+ 2. `Cache-Control: max-age` — expiry = now + max-age. Takes precedence over `Expires`, as [RFC 9111](https://httpwg.org/specs/rfc9111.html#calculating.freshness.lifetime) requires
+ 3. `Expires` header — used as the absolute expiry time. An invalid value (e.g. `-1` or `0`) means already expired
  4. `Last-Modified` header — [heuristic freshness](https://httpwg.org/specs/rfc9111.html#heuristic.freshness): expiry = now + 10% of the time since Last-Modified, capped at one day
  5. None of the above — no expiry information (revalidate on every use)
 
@@ -644,7 +649,7 @@ When a cached entry has expired, a conditional request is sent with:
  * `If-Modified-Since` — from the `Last-Modified` value stored in the cache filename
  * `If-None-Match` — from the `ETag` value stored in the cache filename (if present)
 
-If the server responds `304 Not Modified`, the cached content is reused without re-downloading.
+If the server responds `304 Not Modified`, the cached content is reused without re-downloading. The 304 [freshens](https://httpwg.org/specs/rfc9111.html#freshening.responses) the cached entry: its expiry is recomputed, using the order above, from the stored response headers updated with any the 304 carries. So a 304 with `max-age`, or a stored response with `max-age`, makes the entry fresh again, while a stored `Expires` in the past leaves it expired.
 
 
 ## Icon

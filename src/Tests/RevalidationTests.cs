@@ -370,6 +370,210 @@ public class RevalidationTests
         await Assert.That(await client.GetStringAsync(uri)).IsEqualTo("cached");
     }
 
+    [Test]
+    public async Task MaxAge_TakesPrecedenceOverPastExpires()
+    {
+        var path = CachePath();
+        var server = new FakeServer("\"v1\"", "one")
+        {
+            CacheControl = new()
+            {
+                MaxAge = TimeSpan.FromDays(1)
+            },
+            Expires = "Thu, 01 Jan 2015 00:00:00 GMT"
+        };
+        using var handler = new ReplicantHandler(path, server);
+        using var client = new HttpClient(handler);
+        var uri = "http://example.com/max-age-past-expires";
+
+        await Assert.That(await client.GetStringAsync(uri)).IsEqualTo("one");
+
+        server.Etag = "\"v2\"";
+        server.Content = "two";
+
+        // Still fresh from max-age, so no request is sent
+        await Assert.That(await client.GetStringAsync(uri)).IsEqualTo("one");
+        await Assert.That(server.SentIfNoneMatch).HasSingleItem();
+        await Assert.That(StoredExpiry(path)).IsEqualTo(DateTimeOffset.UtcNow.AddDays(1)).Within(TimeSpan.FromMinutes(1));
+    }
+
+    [Test]
+    public async Task MaxAgeZero_TakesPrecedenceOverFutureExpires()
+    {
+        var path = CachePath();
+        var server = new FakeServer("\"v1\"", "one")
+        {
+            CacheControl = new()
+            {
+                MaxAge = TimeSpan.Zero
+            },
+            Expires = DateTimeOffset.UtcNow.AddDays(1).ToString("R")
+        };
+        using var handler = new ReplicantHandler(path, server);
+        using var client = new HttpClient(handler);
+        var uri = "http://example.com/max-age-zero-future-expires";
+
+        await Assert.That(await client.GetStringAsync(uri)).IsEqualTo("one");
+
+        server.Etag = "\"v2\"";
+        server.Content = "two";
+
+        await Assert.That(await client.GetStringAsync(uri)).IsEqualTo("two");
+        await Assert.That(server.SentIfNoneMatch)
+            .IsEquivalentTo(new[] { null, "\"v1\"" }, CollectionOrdering.Matching);
+    }
+
+    [Test]
+    public async Task NotModified_RefreshesExpiry()
+    {
+        var path = CachePath();
+        var server = new FakeServer("\"v1\"", "one")
+        {
+            CacheControl = new()
+            {
+                MaxAge = TimeSpan.FromDays(1)
+            }
+        };
+        using var handler = new ReplicantHandler(path, server);
+        using var client = new HttpClient(handler);
+        var uri = "http://example.com/not-modified-refresh";
+
+        await Assert.That(await client.GetStringAsync(uri)).IsEqualTo("one");
+        Expire(path);
+
+        // Revalidated: the 304 carries max-age, so the entry is fresh again
+        await Assert.That(await client.GetStringAsync(uri)).IsEqualTo("one");
+        await Assert.That(StoredExpiry(path)).IsEqualTo(DateTimeOffset.UtcNow.AddDays(1)).Within(TimeSpan.FromMinutes(1));
+
+        server.Etag = "\"v2\"";
+        server.Content = "two";
+
+        await Assert.That(await client.GetStringAsync(uri)).IsEqualTo("one");
+        await Assert.That(server.Statuses)
+            .IsEquivalentTo(new[] { HttpStatusCode.OK, HttpStatusCode.NotModified }, CollectionOrdering.Matching);
+    }
+
+    [Test]
+    public async Task NotModified_RefreshesExpiry_Sync()
+    {
+        var path = CachePath();
+        var server = new FakeServer("\"v1\"", "one")
+        {
+            CacheControl = new()
+            {
+                MaxAge = TimeSpan.FromDays(1)
+            }
+        };
+        using var handler = new ReplicantHandler(path, server);
+        using var client = new HttpClient(handler);
+        var uri = "http://example.com/not-modified-refresh-sync";
+
+        string Get()
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, uri);
+            using var response = client.Send(request);
+            using var reader = new StreamReader(response.Content.ReadAsStream());
+            return reader.ReadToEnd();
+        }
+
+        await Assert.That(Get()).IsEqualTo("one");
+        Expire(path);
+
+        await Assert.That(Get()).IsEqualTo("one");
+        await Assert.That(StoredExpiry(path)).IsEqualTo(DateTimeOffset.UtcNow.AddDays(1)).Within(TimeSpan.FromMinutes(1));
+
+        server.Etag = "\"v2\"";
+        server.Content = "two";
+
+        await Assert.That(Get()).IsEqualTo("one");
+        await Assert.That(server.Statuses)
+            .IsEquivalentTo(new[] { HttpStatusCode.OK, HttpStatusCode.NotModified }, CollectionOrdering.Matching);
+    }
+
+    [Test]
+    public async Task NotModified_WithoutCacheHeaders_UsesStoredMaxAge()
+    {
+        var path = CachePath();
+        var server = new FakeServer("\"v1\"", "one")
+        {
+            CacheControl = new()
+            {
+                MaxAge = TimeSpan.FromDays(1)
+            },
+            CacheHeadersOnNotModified = false
+        };
+        using var handler = new ReplicantHandler(path, server);
+        using var client = new HttpClient(handler);
+        var uri = "http://example.com/not-modified-stored-max-age";
+
+        await Assert.That(await client.GetStringAsync(uri)).IsEqualTo("one");
+        Expire(path);
+
+        // The 304 has no Cache-Control, so the stored max-age applies from now
+        await Assert.That(await client.GetStringAsync(uri)).IsEqualTo("one");
+        await Assert.That(StoredExpiry(path)).IsEqualTo(DateTimeOffset.UtcNow.AddDays(1)).Within(TimeSpan.FromMinutes(1));
+        await Assert.That(server.Statuses)
+            .IsEquivalentTo(new[] { HttpStatusCode.OK, HttpStatusCode.NotModified }, CollectionOrdering.Matching);
+    }
+
+    [Test]
+    public async Task NotModified_WithStoredPastExpires_StaysExpired()
+    {
+        var path = CachePath();
+        var server = new FakeServer("\"v1\"", "one")
+        {
+            Expires = "Thu, 01 Jan 2015 00:00:00 GMT",
+            CacheHeadersOnNotModified = false
+        };
+        using var handler = new ReplicantHandler(path, server);
+        using var client = new HttpClient(handler);
+        var uri = "http://example.com/not-modified-stored-past-expires";
+
+        await Assert.That(await client.GetStringAsync(uri)).IsEqualTo("one");
+        // The stored Expires is an absolute time in the past, so a 304 without new headers leaves the entry expired
+        await Assert.That(await client.GetStringAsync(uri)).IsEqualTo("one");
+        await Assert.That(await client.GetStringAsync(uri)).IsEqualTo("one");
+
+        await Assert.That(server.SentIfNoneMatch)
+            .IsEquivalentTo(new[] { null, "\"v1\"", "\"v1\"" }, CollectionOrdering.Matching);
+    }
+
+    [Test]
+    public async Task NotModified_RefreshesExpiry_HttpCache()
+    {
+        var path = CachePath();
+        var notModified = new HttpResponseMessage(HttpStatusCode.NotModified)
+        {
+            Content = new StringContent(""),
+            Headers =
+            {
+                CacheControl = new()
+                {
+                    MaxAge = TimeSpan.FromDays(1)
+                }
+            }
+        };
+        var mock = new MockHttpClient(notModified);
+        await using var cache = new HttpCache(path, mock);
+        var uri = "http://test/not-modified-refresh";
+        await cache.AddItemAsync(uri, "content", expiry: DateTimeOffset.UtcNow.AddDays(-1), etag: "\"e\"");
+
+        using (var result = await cache.DownloadAsync(uri))
+        {
+            await Assert.That(result.Revalidated).IsTrue();
+            await Assert.That(await result.AsStringAsync(default)).IsEqualTo("content");
+        }
+
+        await Assert.That(StoredExpiry(path)).IsEqualTo(DateTimeOffset.UtcNow.AddDays(1)).Within(TimeSpan.FromMinutes(1));
+        await Assert.That(mock.Requests).HasSingleItem();
+    }
+
+    static void Expire(string path) =>
+        File.SetLastWriteTimeUtc(Directory.GetFiles(path, "*.bin").Single(), DateTime.UtcNow.AddDays(-1));
+
+    static DateTimeOffset StoredExpiry(string path) =>
+        Timestamp.FromPath(Directory.GetFiles(path, "*.bin").Single()).Expiry!.Value;
+
     class FakeServer(string? etag, string content) :
         HttpMessageHandler
     {
@@ -380,8 +584,15 @@ public class RevalidationTests
         public DateTimeOffset? LastModified { get; set; }
         public List<string?> SentIfNoneMatch { get; } = [];
         public List<HttpStatusCode> Statuses { get; } = [];
+        public bool CacheHeadersOnNotModified { get; set; } = true;
 
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, Cancel cancel)
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, Cancel cancel) =>
+            Task.FromResult(Respond(request));
+
+        protected override HttpResponseMessage Send(HttpRequestMessage request, Cancel cancel) =>
+            Respond(request);
+
+        HttpResponseMessage Respond(HttpRequestMessage request)
         {
             string? ifNoneMatch = null;
             if (request.Headers.TryGetValues("If-None-Match", out var values))
@@ -403,19 +614,24 @@ public class RevalidationTests
                 };
             Statuses.Add(response.StatusCode);
 
-            response.Headers.CacheControl = CacheControl;
             if (Etag != null)
             {
                 response.Headers.TryAddWithoutValidation("ETag", Etag);
             }
 
+            if (notModified && !CacheHeadersOnNotModified)
+            {
+                return response;
+            }
+
+            response.Headers.CacheControl = CacheControl;
             if (Expires != null)
             {
                 response.Content.Headers.TryAddWithoutValidation("Expires", Expires);
             }
 
             response.Content.Headers.LastModified = LastModified;
-            return Task.FromResult(response);
+            return response;
         }
     }
 }
