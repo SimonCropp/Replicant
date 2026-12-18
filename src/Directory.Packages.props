@@ -22,7 +22,7 @@
     <PackageVersion Include="DiffEngine" Version="21.2.4" />
     <PackageVersion Include="EmptyFiles" Version="8.20.1" />
     <PackageVersion Include="SimpleInfoName" Version="3.2.1" />
-    <PackageVersion Include="TUnit" Version="1.95.1" />
+    <PackageVersion Include="TUnit" Version="1.95.3" />
     <PackageVersion Include="Verify" Version="33.9.4" />
   </ItemGroup>
 </Project>
