@@ -74,8 +74,7 @@ public class ReplicantHandler : DelegatingHandler
     protected override Task<HttpResponseMessage> SendAsync(
         HttpRequestMessage request, Cancel cancel)
     {
-        if (request.Method != HttpMethod.Get &&
-            request.Method != HttpMethod.Head)
+        if (!CacheKey.IsCacheable(request.Method))
         {
             return base.SendAsync(request, cancel);
         }
@@ -86,9 +85,9 @@ public class ReplicantHandler : DelegatingHandler
     async Task<HttpResponseMessage> SendAsyncCore(
         HttpRequestMessage request, Cancel cancel)
     {
-        var uri = request.RequestUri!;
+        var key = CacheKey.FromRequest(request);
         var (_, _, resultFile, response) = await session.ProcessAsync(
-            uri,
+            key,
             possibleTimestamp =>
             {
                 if (possibleTimestamp is { } timestamp)
@@ -108,7 +107,7 @@ public class ReplicantHandler : DelegatingHandler
     protected override HttpResponseMessage Send(
         HttpRequestMessage request, Cancel cancel)
     {
-        if (request.Method != HttpMethod.Get && request.Method != HttpMethod.Head)
+        if (!CacheKey.IsCacheable(request.Method))
         {
             return base.Send(request, cancel);
         }
@@ -119,9 +118,9 @@ public class ReplicantHandler : DelegatingHandler
     HttpResponseMessage SendCore(
         HttpRequestMessage request, Cancel cancel)
     {
-        var uri = request.RequestUri!;
+        var key = CacheKey.FromRequest(request);
         var (_, _, resultFile, response) = session.Process(
-            uri,
+            key,
             timestamp =>
             {
                 if (timestamp is { } t)

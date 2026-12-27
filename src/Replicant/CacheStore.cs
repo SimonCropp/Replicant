@@ -46,10 +46,9 @@ class CacheStore
         timer = new(_ => PurgeOldAndReschedule(), null, this.purgeInterval, ignoreTimeSpan);
     }
 
-    public FilePair? FindContentFileForUri(Uri uri)
+    public FilePair? FindContentFile(CacheKey key)
     {
-        var hash = Hash.Compute(uri.AbsoluteUri);
-        var copies = GetCopies(hash);
+        var copies = GetCopies(key.KeyHash);
 
         if (copies.Count == 0)
         {
@@ -58,11 +57,43 @@ class CacheStore
 
         var newest = copies.MaxBy(_ => _.stored);
         PurgeCopiesStoredBefore(copies, newest.stored);
+
+        if (key.RejectsHeadResponse &&
+            IsHeadResponse(newest.pair))
+        {
+            TryPurge(newest.pair);
+            return null;
+        }
+
         return newest.pair;
     }
 
+    // HEAD and GET used to share a key, so an entry written then can hold a HEAD response where a GET finds it.
+    // No content but a Content-Length above zero means it answered a HEAD. A HEAD response that had no
+    // Content-Length looks the same as an empty GET response, so it is not detected.
+    static bool IsHeadResponse(FilePair pair)
+    {
+        try
+        {
+            if (new FileInfo(pair.Content).Length != 0)
+            {
+                return false;
+            }
+
+            return MetaData.ReadMeta(pair.Meta)
+                .ContentHeaders
+                .Any(_ => _.Key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase) &&
+                          _.Value.Any(value => long.TryParse(value, out var length) && length > 0));
+        }
+        catch (Exception exception)
+        {
+            HttpCache.LogError($"Could not check item for a HEAD response. Path: {pair.Content}. Error: {exception.Message}");
+            return false;
+        }
+    }
+
     // Each stored response gets a file name from its Last-Modified and ETag, so storing a newer
-    // response for a URI does not replace the older copy. Order the copies by when they were stored.
+    // response for a key does not replace the older copy. Order the copies by when they were stored.
     List<(FilePair pair, DateTime stored)> GetCopies(string hash) =>
         Directory
             .EnumerateFiles(directory, $"{hash}_*.bin")
@@ -151,20 +182,20 @@ class CacheStore
     }
 
     public Task<FilePair> StoreResponseAsync(
-        HttpResponseMessage response, Uri uri, Cancel cancel)
+        HttpResponseMessage response, CacheKey key, Cancel cancel)
     {
-        var timestamp = Timestamp.FromResponse(uri, response);
+        var timestamp = Timestamp.FromResponse(key, response);
         var meta = MetaData.FromEnumerables(
-            uri.AbsoluteUri, response.Headers, response.Content.Headers, response.TrailingHeaders(), response.StatusCode);
+            key.Uri.AbsoluteUri, response.Headers, response.Content.Headers, response.TrailingHeaders(), response.StatusCode);
         return AddItemAsync(cancel, c => response.Content.ReadAsStreamAsync(c), meta, timestamp);
     }
 
     public FilePair StoreResponse(
-        HttpResponseMessage response, Uri uri, Cancel cancel)
+        HttpResponseMessage response, CacheKey key, Cancel cancel)
     {
-        var timestamp = Timestamp.FromResponse(uri, response);
+        var timestamp = Timestamp.FromResponse(key, response);
         var meta = MetaData.FromEnumerables(
-            uri.AbsoluteUri, response.Headers, response.Content.Headers, response.TrailingHeaders(), response.StatusCode);
+            key.Uri.AbsoluteUri, response.Headers, response.Content.Headers, response.TrailingHeaders(), response.StatusCode);
         using var stream = response.Content.ReadAsStream(cancel);
         return AddItem(stream, meta, timestamp);
     }

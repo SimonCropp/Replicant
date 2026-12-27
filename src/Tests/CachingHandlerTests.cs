@@ -103,6 +103,170 @@ public class CachingHandlerTests
         await Assert.That(response2.StatusCode).IsEqualTo(HttpStatusCode.OK);
     }
 
+    // Answers a GET with content, and a HEAD with the same headers but no content
+    class HeadServer(string content) :
+        HttpMessageHandler
+    {
+        public List<HttpMethod> Received { get; } = [];
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, Cancel cancel) =>
+            Task.FromResult(Respond(request));
+
+        protected override HttpResponseMessage Send(HttpRequestMessage request, Cancel cancel) =>
+            Respond(request);
+
+        HttpResponseMessage Respond(HttpRequestMessage request)
+        {
+            Received.Add(request.Method);
+            var response = new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(request.Method == HttpMethod.Head ? "" : content),
+                Headers =
+                {
+                    CacheControl = CacheHeaders.OneDay
+                }
+            };
+            response.Content.Headers.ContentLength = content.Length;
+            return response;
+        }
+    }
+
+    static async Task<string> Send(HttpClient client, HttpMethod method, string uri, bool sync)
+    {
+        using var request = new HttpRequestMessage(method, uri);
+        using var response = sync
+            ? client.Send(request)
+            : await client.SendAsync(request);
+        return await response.Content.ReadAsStringAsync();
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task HeadThenGet_AreCachedSeparately(bool sync)
+    {
+        var path = CachePath($"HeadThenGet_{sync}");
+        var server = new HeadServer("hello");
+        using var handler = new ReplicantHandler(path, server);
+        using var client = new HttpClient(handler);
+        var uri = "http://example.com/head-then-get";
+
+        await Assert.That(await Send(client, HttpMethod.Head, uri, sync)).IsEqualTo("");
+        await Assert.That(await Send(client, HttpMethod.Get, uri, sync)).IsEqualTo("hello");
+
+        // Each is then served from its own entry
+        await Assert.That(await Send(client, HttpMethod.Head, uri, sync)).IsEqualTo("");
+        await Assert.That(await Send(client, HttpMethod.Get, uri, sync)).IsEqualTo("hello");
+
+        await Assert.That(server.Received)
+            .IsEquivalentTo(new[] { HttpMethod.Head, HttpMethod.Get }, CollectionOrdering.Matching);
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task GetThenHead_KeepsGetEntry(bool sync)
+    {
+        var path = CachePath($"GetThenHead_{sync}");
+        var server = new HeadServer("hello");
+        // Revalidate every use, so the HEAD response is stored after the GET response
+        using var handler = new ReplicantHandler(path, server, alwaysRevalidate: true);
+        using var client = new HttpClient(handler);
+        var uri = "http://example.com/get-then-head";
+
+        await Assert.That(await Send(client, HttpMethod.Get, uri, sync)).IsEqualTo("hello");
+        await Assert.That(await Send(client, HttpMethod.Head, uri, sync)).IsEqualTo("");
+
+        // Storing the HEAD response must not have replaced the GET entry
+        var getEntry = Directory
+            .GetFiles(path, $"{Hash.Compute(uri)}_*.bin")
+            .Single();
+        await Assert.That(await File.ReadAllTextAsync(getEntry)).IsEqualTo("hello");
+    }
+
+    // Before HEAD had its own cache key, a HEAD response was stored where a GET finds it
+    static async Task WriteEntry(string path, string uri, string content, string contentLength)
+    {
+        Directory.CreateDirectory(path);
+        var pair = FilePair.FromContentFile(
+            Path.Combine(path, $"{Hash.Compute(uri)}_2026-01-01T000000_Sv1.bin"));
+        await File.WriteAllTextAsync(pair.Content, content);
+        var meta = MetaData.FromEnumerables(
+            uri,
+            [],
+            [new("Content-Length", [contentLength])],
+            [],
+            HttpStatusCode.OK);
+        await File.WriteAllTextAsync(pair.Meta, System.Text.Json.JsonSerializer.Serialize(meta));
+        pair.SetExpiry(DateTimeOffset.UtcNow.AddDays(1));
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task HeadResponseStoredByOldVersion_IsNotServedToGet(bool sync)
+    {
+        var path = CachePath($"OldHead_{sync}");
+        var uri = "http://example.com/old-head";
+        await WriteEntry(path, uri, content: "", contentLength: "5");
+        var server = new HeadServer("hello");
+        using var handler = new ReplicantHandler(path, server);
+        using var client = new HttpClient(handler);
+
+        await Assert.That(await Send(client, HttpMethod.Get, uri, sync)).IsEqualTo("hello");
+        await Assert.That(await Send(client, HttpMethod.Get, uri, sync)).IsEqualTo("hello");
+
+        await Assert.That(server.Received).HasSingleItem();
+        await Assert.That(Directory.GetFiles(path, "*.bin")).HasSingleItem();
+    }
+
+    [Test]
+    public async Task EmptyGetResponseStoredByOldVersion_IsServed()
+    {
+        var path = CachePath();
+        var uri = "http://example.com/old-empty-get";
+        await WriteEntry(path, uri, content: "", contentLength: "0");
+        var server = new HeadServer("hello");
+        using var handler = new ReplicantHandler(path, server);
+        using var client = new HttpClient(handler);
+
+        await Assert.That(await client.GetStringAsync(uri)).IsEqualTo("");
+        await Assert.That(server.Received).IsEmpty();
+    }
+
+    [Test]
+    public async Task HeadResponseStoredByOldVersion_HttpCache_IsNotServedToGet()
+    {
+        var path = CachePath();
+        var uri = "http://example.com/old-head-http-cache";
+        await WriteEntry(path, uri, content: "", contentLength: "5");
+        var server = new HeadServer("hello");
+        using var client = new HttpClient(server);
+        await using var cache = new HttpCache(path, client);
+
+        await Assert.That(await cache.StringAsync(uri)).IsEqualTo("hello");
+        await Assert.That(server.Received).HasSingleItem();
+    }
+
+    // modifyRequest can make the request a HEAD, and then the stored HEAD response is the right answer
+    [Test]
+    public async Task HeadViaModifyRequest_HttpCache_IsServedFromCache()
+    {
+        var path = CachePath();
+        var uri = "http://example.com/head-modify-request";
+        var server = new HeadServer("hello");
+        using var client = new HttpClient(server);
+        await using var cache = new HttpCache(path, client);
+
+        for (var i = 0; i < 2; i++)
+        {
+            using var response = await cache.ResponseAsync(uri, modifyRequest: _ => _.Method = HttpMethod.Head);
+            await Assert.That(response.Content.Headers.ContentLength).IsEqualTo(5);
+        }
+
+        await Assert.That(server.Received).HasSingleItem();
+    }
+
     [Test]
     public async Task CacheHit_NotModified()
     {

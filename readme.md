@@ -556,7 +556,7 @@ graph TD
     Request[Incoming HTTP Request]
     IsGetOrHead{GET or HEAD?}
     Passthrough[Pass through to server]
-    CacheExists{Cached file<br/>exists for URI?}
+    CacheExists{Cached file<br/>exists for method<br/>and URI?}
     SendNew[Send request to server]
     IsSuccess{Response 2xx?}
     Is404{HTTP 404?}
@@ -640,7 +640,7 @@ When storing a response, the cache expiry is derived from response headers in th
 
 The expiry is persisted as the cached file's **last-write-time** in the filesystem. "No expiry information" and "already expired" are stored as distinct dates, and both revalidate.
 
-When a response for a URI is stored, any previously cached entries for that URI are removed, so revalidation always uses the latest `ETag` and `Last-Modified`.
+`HEAD` and `GET` responses for the same URI are cached separately. When a response is stored, any previously cached entries for the same method and URI are removed, so revalidation always uses the latest `ETag` and `Last-Modified`.
 
 ### Conditional request headers
 

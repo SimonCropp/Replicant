@@ -92,8 +92,9 @@ public partial class HttpCache :
         Cancel cancel = default)
     {
         var session = new CacheSession(store, staleIfError, cache404, maxRetries, minFreshness, alwaysRevalidate);
+        var key = BuildKey(uri, modifyRequest);
         var (revalidated, stored, resultFile, response) = await session.ProcessAsync(
-            uri,
+            key,
             async timestamp =>
             {
                 using var request = BuildRequest(uri, modifyRequest);
@@ -125,8 +126,9 @@ public partial class HttpCache :
         Cancel cancel = default)
     {
         var session = new CacheSession(store, staleIfError, cache404, maxRetries, minFreshness, alwaysRevalidate);
+        var key = BuildKey(uri, modifyRequest);
         var (revalidated, stored, resultFile, response) = session.Process(
-            uri,
+            key,
             timestamp =>
             {
                 using var request = BuildRequest(uri, modifyRequest);
@@ -143,6 +145,10 @@ public partial class HttpCache :
             ? new(response)
             : new(resultFile!.Value, revalidated, stored);
     }
+
+    // modifyRequest can change the method to HEAD, and then an entry holding a HEAD response is the right one
+    static CacheKey BuildKey(Uri uri, Action<HttpRequestMessage>? modifyRequest) =>
+        CacheKey.ForGet(uri, rejectsHeadResponse: modifyRequest == null);
 
     static HttpRequestMessage BuildRequest(Uri uri, Action<HttpRequestMessage>? modifyRequest)
     {
@@ -168,14 +174,13 @@ public partial class HttpCache :
         Headers? trailingHeaders = null,
         Cancel cancel = default)
     {
-        var hash = Hash.Compute(uri.AbsoluteUri);
         var now = DateTimeOffset.Now;
 
         var timestamp = new Timestamp(
             expiry,
             modified.GetValueOrDefault(now),
             Etag.FromHeader(etag),
-            hash);
+            CacheKey.ForGet(uri).KeyHash);
 
         responseHeaders ??= [];
         contentHeaders ??= [];
@@ -200,8 +205,8 @@ public partial class HttpCache :
     }
 
     async Task<Result> AddItemAsync(HttpResponseMessage response, Uri uri, Cancel cancel) =>
-        new(await store.StoreResponseAsync(response, uri, cancel), true, true);
+        new(await store.StoreResponseAsync(response, CacheKey.ForGet(uri), cancel), true, true);
 
     Result AddItem(HttpResponseMessage response, Uri uri, Cancel cancel) =>
-        new(store.StoreResponse(response, uri, cancel), true, true);
+        new(store.StoreResponse(response, CacheKey.ForGet(uri), cancel), true, true);
 }

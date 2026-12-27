@@ -1,44 +1,44 @@
 class CacheSession(CacheStore store, bool staleIfError, bool cache404 = false, int maxRetries = 0, TimeSpan? minFreshness = null, bool alwaysRevalidate = false, bool throwOnError = true)
 {
     public async Task<(bool revalidated, bool stored, FilePair? file, HttpResponseMessage? response)> ProcessAsync(
-        Uri uri,
+        CacheKey key,
         Func<Timestamp?, Task<HttpResponseMessage>> sendAsync,
         Cancel cancel)
     {
-        var existingFile = store.FindContentFileForUri(uri);
+        var existingFile = store.FindContentFile(key);
 
         if (existingFile == null)
         {
             var response = maxRetries > 0
                 ? await Retry.SendAsync(sendAsync, null, maxRetries, cancel)
                 : await sendAsync(null);
-            return await StoreNewResponseAsync(response, uri, cancel);
+            return await StoreNewResponseAsync(response, key, cancel);
         }
 
-        return await RevalidateAsync(existingFile.Value, uri, sendAsync, cancel);
+        return await RevalidateAsync(existingFile.Value, key, sendAsync, cancel);
     }
 
     public (bool revalidated, bool stored, FilePair? file, HttpResponseMessage? response) Process(
-        Uri uri,
+        CacheKey key,
         Func<Timestamp?, HttpResponseMessage> send,
         Cancel cancel)
     {
-        var existingFile = store.FindContentFileForUri(uri);
+        var existingFile = store.FindContentFile(key);
 
         if (existingFile == null)
         {
             var response = maxRetries > 0
                 ? Retry.Send(send, null, maxRetries)
                 : send(null);
-            return StoreNewResponse(response, uri, cancel);
+            return StoreNewResponse(response, key, cancel);
         }
 
-        return Revalidate(existingFile.Value, uri, send, cancel);
+        return Revalidate(existingFile.Value, key, send, cancel);
     }
 
     async Task<(bool revalidated, bool stored, FilePair? file, HttpResponseMessage? response)> RevalidateAsync(
         FilePair existingFile,
-        Uri uri,
+        CacheKey key,
         Func<Timestamp?, Task<HttpResponseMessage>> sendAsync,
         Cancel cancel)
     {
@@ -67,7 +67,7 @@ class CacheSession(CacheStore store, bool staleIfError, bool cache404 = false, i
             throw;
         }
 
-        var (stored, resultFile) = await HandleCacheStatusAsync(response, existingFile, uri, cancel);
+        var (stored, resultFile) = await HandleCacheStatusAsync(response, existingFile, key, cancel);
         return resultFile == null
             ? (true, stored, null, response)
             : (true, stored, resultFile, null);
@@ -75,7 +75,7 @@ class CacheSession(CacheStore store, bool staleIfError, bool cache404 = false, i
 
     (bool revalidated, bool stored, FilePair? file, HttpResponseMessage? response) Revalidate(
         FilePair existingFile,
-        Uri uri,
+        CacheKey key,
         Func<Timestamp?, HttpResponseMessage> send,
         Cancel cancel)
     {
@@ -104,7 +104,7 @@ class CacheSession(CacheStore store, bool staleIfError, bool cache404 = false, i
             throw;
         }
 
-        var (stored, resultFile) = HandleCacheStatus(response, existingFile, uri, cancel);
+        var (stored, resultFile) = HandleCacheStatus(response, existingFile, key, cancel);
         return resultFile == null
             ? (true, stored, null, response)
             : (true, stored, resultFile, null);
@@ -128,7 +128,7 @@ class CacheSession(CacheStore store, bool staleIfError, bool cache404 = false, i
     }
 
     async Task<(bool stored, FilePair? file)> HandleCacheStatusAsync(
-        HttpResponseMessage response, FilePair existingFile, Uri uri, Cancel cancel)
+        HttpResponseMessage response, FilePair existingFile, CacheKey key, Cancel cancel)
     {
         var status = response.GetCacheStatus(staleIfError, cache404, throwOnError);
         switch (status)
@@ -151,7 +151,7 @@ class CacheSession(CacheStore store, bool staleIfError, bool cache404 = false, i
             {
                 using (response)
                 {
-                    return (true, await store.StoreResponseAsync(response, uri, cancel));
+                    return (true, await store.StoreResponseAsync(response, key, cancel));
                 }
             }
             case CacheStatus.NoStore:
@@ -168,7 +168,7 @@ class CacheSession(CacheStore store, bool staleIfError, bool cache404 = false, i
     }
 
     (bool stored, FilePair? file) HandleCacheStatus(
-        HttpResponseMessage response, FilePair existingFile, Uri uri, Cancel cancel)
+        HttpResponseMessage response, FilePair existingFile, CacheKey key, Cancel cancel)
     {
         var status = response.GetCacheStatus(staleIfError, cache404, throwOnError);
         switch (status)
@@ -191,7 +191,7 @@ class CacheSession(CacheStore store, bool staleIfError, bool cache404 = false, i
             {
                 using (response)
                 {
-                    return (true, store.StoreResponse(response, uri, cancel));
+                    return (true, store.StoreResponse(response, key, cancel));
                 }
             }
             case CacheStatus.NoStore:
@@ -208,7 +208,7 @@ class CacheSession(CacheStore store, bool staleIfError, bool cache404 = false, i
     }
 
     async Task<(bool revalidated, bool stored, FilePair? file, HttpResponseMessage? response)> StoreNewResponseAsync(
-        HttpResponseMessage response, Uri uri, Cancel cancel)
+        HttpResponseMessage response, CacheKey key, Cancel cancel)
     {
         if (!response.IsSuccessStatusCode &&
             (!cache404 || response.StatusCode != HttpStatusCode.NotFound))
@@ -228,12 +228,12 @@ class CacheSession(CacheStore store, bool staleIfError, bool cache404 = false, i
 
         using (response)
         {
-            return (true, true, await store.StoreResponseAsync(response, uri, cancel), null);
+            return (true, true, await store.StoreResponseAsync(response, key, cancel), null);
         }
     }
 
     (bool revalidated, bool stored, FilePair? file, HttpResponseMessage? response) StoreNewResponse(
-        HttpResponseMessage response, Uri uri, Cancel cancel)
+        HttpResponseMessage response, CacheKey key, Cancel cancel)
     {
         if (!response.IsSuccessStatusCode &&
             (!cache404 || response.StatusCode != HttpStatusCode.NotFound))
@@ -253,7 +253,7 @@ class CacheSession(CacheStore store, bool staleIfError, bool cache404 = false, i
 
         using (response)
         {
-            return (true, true, store.StoreResponse(response, uri, cancel), null);
+            return (true, true, store.StoreResponse(response, key, cancel), null);
         }
     }
 
