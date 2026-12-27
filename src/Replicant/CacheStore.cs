@@ -173,6 +173,12 @@ class CacheStore
     {
         tempFile.SetExpiry(timestamp.Expiry);
 
+        // Without its ETag the entry is revalidated using only If-Modified-Since
+        if (FileEx.IsTooLong(Path.Combine(directory, timestamp.MetaFileName)))
+        {
+            timestamp = timestamp.WithoutEtag();
+        }
+
         var contentFile = Path.Combine(directory, timestamp.ContentFileName);
         var metaFile = Path.Combine(directory, timestamp.MetaFileName);
 
@@ -318,6 +324,8 @@ class CacheStore
 
     public void PurgeOld()
     {
+        PurgeCutOff();
+
         foreach (var file in Directory
             .EnumerateFiles(directory, "*_*_*.bin")
             .OrderByDescending(File.GetLastAccessTime)
@@ -325,6 +333,21 @@ class CacheStore
         {
             var pair = FilePair.FromContentFile(file);
             pair.PurgeItem();
+        }
+    }
+
+    // Older versions could store one of these for every request, and nothing else removes them
+    void PurgeCutOff()
+    {
+        foreach (var file in Directory
+            .EnumerateFiles(directory, "*.bin")
+            .Where(Timestamp.IsCutOff))
+        {
+            var pair = FilePair.FromContentFile(file);
+            if (pair.Exists())
+            {
+                TryPurge(pair);
+            }
         }
     }
 

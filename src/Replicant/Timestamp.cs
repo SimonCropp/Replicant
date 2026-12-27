@@ -35,6 +35,31 @@
         return new(expiry, modified, etag, hash);
     }
 
+    public Timestamp WithoutEtag() =>
+        new(Expiry, Modified, Etag.Empty, UriHash);
+
+    // Before ETags were escaped, a directory separator in one cut off the start of the file name, which left
+    // {end of the etag}{guid}. No lookup finds such a file.
+    public static bool IsCutOff(string path)
+    {
+        const int guidLength = 36;
+        var file = Path.GetFileNameWithoutExtension(path);
+        if (file.Length < guidLength ||
+            !Guid.TryParseExact(file[^guidLength..], "D", out _))
+        {
+            return false;
+        }
+
+        // An entry stored while another copy was locked also ends with a guid, but has {hash}_{date}_ before it
+        var indexOf = file.IndexOf('_');
+        return indexOf < 0 ||
+               file.Length < indexOf + 19 ||
+               !TryParseModified(file.AsSpan(indexOf + 1, 17), out _);
+    }
+
+    static bool TryParseModified(CharSpan value, out DateTimeOffset modified) =>
+        DateTimeOffset.TryParseExact(value, "yyyy-MM-ddTHHmmss".AsSpan(), null, DateTimeStyles.AssumeUniversal, out modified);
+
     public static Timestamp FromPath(string path)
     {
         var file = Path.GetFileNameWithoutExtension(path);
@@ -54,7 +79,7 @@
         var modifiedSpan = fileSpan.Slice(indexOf + 1, 17);
         var etagSpan = fileSpan[(indexOf + 19)..];
 
-        if (!DateTimeOffset.TryParseExact(modifiedSpan, "yyyy-MM-ddTHHmmss".AsSpan(), null, DateTimeStyles.AssumeUniversal, out var modified))
+        if (!TryParseModified(modifiedSpan, out var modified))
         {
             throw new ArgumentException(
                 $"Invalid date format in cache filename. Expected 'yyyy-MM-ddTHHmmss', got '{modifiedSpan.ToString()}'",

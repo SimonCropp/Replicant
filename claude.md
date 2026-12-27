@@ -49,6 +49,7 @@ Tests target net10.0 only. The library targets net48, net8.0, net9.0, and net10.
 - `Result` — wraps a download outcome (file reference or HttpResponseMessage) with cache state flags
 - `FilePair` — manages paired `{content.bin, metadata.json}` cache files
 - `Timestamp` — parses/generates cache filenames: `{sha1hash}_{timestamp}_{etag}.bin`
+- `Etag` — converts between the `ETag` header and its part of the filename: `S{tag}` (strong), `W{tag}` (weak), `E{percent encoded header}` (when the tag has characters the file system rejects), or empty (no `ETag`, or too long for a filename)
 - `MetaData` — JSON-serialized HTTP headers stored alongside cached content
 - `DeriveCacheStatus` — decision logic for cache behavior based on HTTP headers
 - `CacheStatus` — enum: `Hit`, `Stored`, `NoStore`, `Revalidate`, `UseStaleDueToError`

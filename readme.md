@@ -647,7 +647,7 @@ When a response for a URI is stored, any previously cached entries for that URI 
 When a cached entry has expired, a conditional request is sent with:
 
  * `If-Modified-Since` — from the `Last-Modified` value stored in the cache filename
- * `If-None-Match` — from the `ETag` value stored in the cache filename (if present)
+ * `If-None-Match` — from the `ETag` value stored in the cache filename (if present). An `ETag` that makes the filename too long for the file system is not stored, so only `If-Modified-Since` is sent
 
 If the server responds `304 Not Modified`, the cached content is reused without re-downloading. The 304 [freshens](https://httpwg.org/specs/rfc9111.html#freshening.responses) the cached entry: its expiry is recomputed, using the order above, from the stored response headers updated with any the 304 carries. So a 304 with `max-age`, or a stored response with `max-age`, makes the entry fresh again, while a stored `Expires` in the past leaves it expired.
 

@@ -38,6 +38,32 @@
         return Path.Combine(TempPath, randomFileName);
     }
 
+    // The limits on a path and a file name depend on the file system and, on .NET Framework, on the configuration
+    // of the app. So ask the file system, except for a path that is within all of them.
+    public static bool IsTooLong(string path)
+    {
+        if (Encoding.UTF8.GetByteCount(path) <= 255)
+        {
+            return false;
+        }
+
+        try
+        {
+            File.GetAttributes(path);
+            return false;
+        }
+        catch (Exception exception)
+            when (exception is FileNotFoundException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+        catch (IOException)
+        {
+            // Depending on the platform: path too long, directory not found, or invalid name
+            return true;
+        }
+    }
+
     public static Stream OpenWrite(string path) =>
         new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, 4096, true);
 }
