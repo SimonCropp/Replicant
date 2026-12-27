@@ -2,7 +2,7 @@ namespace Replicant;
 
 /// <summary>
 /// A <see cref="DelegatingHandler"/> that caches HTTP GET, HEAD and QUERY responses to disk.
-/// A QUERY response is cached per request content, so the content of a QUERY is buffered in memory before it is sent.
+/// Responses are cached per request content, so any request content is buffered in memory before it is sent.
 /// Non-success responses are returned to the caller (not thrown) and are not cached, unless 404 caching is enabled.
 /// </summary>
 public class ReplicantHandler : DelegatingHandler
@@ -86,7 +86,7 @@ public class ReplicantHandler : DelegatingHandler
     async Task<HttpResponseMessage> SendAsyncCore(
         HttpRequestMessage request, Cancel cancel)
     {
-        var key = await CacheKey.FromRequestAsync(request, cancel);
+        var key = await CacheKey.FromRequestAsync(request, request.RequestUri!, cancel);
         var (_, _, resultFile, response) = await session.ProcessAsync(
             key,
             possibleTimestamp =>
@@ -119,7 +119,7 @@ public class ReplicantHandler : DelegatingHandler
     HttpResponseMessage SendCore(
         HttpRequestMessage request, Cancel cancel)
     {
-        var key = CacheKey.FromRequest(request, cancel);
+        var key = CacheKey.FromRequest(request, request.RequestUri!, cancel);
         var (_, _, resultFile, response) = session.Process(
             key,
             timestamp =>

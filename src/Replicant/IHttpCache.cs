@@ -1,5 +1,13 @@
 ﻿namespace Replicant;
 
+/// <summary>
+/// Downloads resources, and caches the responses to disk.
+/// </summary>
+/// <remarks>
+/// Members that take a <c>modifyRequest</c> run it on every call, including when the response comes from the cache,
+/// and again for each retry. The method and the content it sets are part of the cache key; request headers are not.
+/// The request and its content are disposed after use, so it must create new content each time it runs.
+/// </remarks>
 public interface IHttpCache:
     IDisposable,
     IAsyncDisposable

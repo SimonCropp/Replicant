@@ -248,7 +248,7 @@ public class CachingHandlerTests
         await Assert.That(server.Received).HasSingleItem();
     }
 
-    // modifyRequest can make the request a HEAD, and then the stored HEAD response is the right answer
+    // modifyRequest can make the request a HEAD, which has its own entry
     [Test]
     public async Task HeadViaModifyRequest_HttpCache_IsServedFromCache()
     {

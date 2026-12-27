@@ -92,12 +92,17 @@ public partial class HttpCache :
         Cancel cancel = default)
     {
         var session = new CacheSession(store, staleIfError, cache404, maxRetries, minFreshness, alwaysRevalidate);
-        var key = BuildKey(uri, modifyRequest);
+        // The request decides the key, so it is built before the cache is read, and then used for the first attempt
+        using var firstRequest = BuildRequest(uri, modifyRequest);
+        var key = await CacheKey.FromRequestAsync(firstRequest, uri, cancel);
+        var firstSent = false;
         var (revalidated, stored, resultFile, response) = await session.ProcessAsync(
             key,
             async timestamp =>
             {
-                using var request = BuildRequest(uri, modifyRequest);
+                // A request can only be sent once, so a retry needs another
+                using var request = firstSent ? BuildRequest(uri, modifyRequest) : firstRequest;
+                firstSent = true;
                 if (timestamp is { } t)
                 {
                     t.ApplyHeadersToRequest(request);
@@ -126,12 +131,17 @@ public partial class HttpCache :
         Cancel cancel = default)
     {
         var session = new CacheSession(store, staleIfError, cache404, maxRetries, minFreshness, alwaysRevalidate);
-        var key = BuildKey(uri, modifyRequest);
+        // The request decides the key, so it is built before the cache is read, and then used for the first attempt
+        using var firstRequest = BuildRequest(uri, modifyRequest);
+        var key = CacheKey.FromRequest(firstRequest, uri, cancel);
+        var firstSent = false;
         var (revalidated, stored, resultFile, response) = session.Process(
             key,
             timestamp =>
             {
-                using var request = BuildRequest(uri, modifyRequest);
+                // A request can only be sent once, so a retry needs another
+                using var request = firstSent ? BuildRequest(uri, modifyRequest) : firstRequest;
+                firstSent = true;
                 if (timestamp is { } t)
                 {
                     t.ApplyHeadersToRequest(request);
@@ -145,10 +155,6 @@ public partial class HttpCache :
             ? new(response)
             : new(resultFile!.Value, revalidated, stored);
     }
-
-    // modifyRequest can change the method to HEAD, and then an entry holding a HEAD response is the right one
-    static CacheKey BuildKey(Uri uri, Action<HttpRequestMessage>? modifyRequest) =>
-        CacheKey.ForGet(uri, rejectsHeadResponse: modifyRequest == null);
 
     static HttpRequestMessage BuildRequest(Uri uri, Action<HttpRequestMessage>? modifyRequest)
     {

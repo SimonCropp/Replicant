@@ -156,7 +156,8 @@ using var response = await client.SendAsync(request);
  * A cached response is used only when the URI, the content, and the `Content-Type`, `Content-Encoding`, and `Content-Language` headers are all the same. Content is compared byte for byte, so the same JSON with different whitespace is a different query.
  * Each distinct query is a separate entry, and counts toward `maxEntries`.
  * The request content is buffered in memory before it is sent, since it is part of the cache key.
- * `HttpCache` does not support `QUERY`.
+ * A `GET` with content is also cached per content.
+ * `HttpCache` has no methods for `QUERY`, but the request can be made one: see [Customizing HttpRequestMessage](#customizing-httprequestmessage).
 
 
 ### DelegatingHandler with HttpClientFactory
@@ -513,6 +514,10 @@ using var handler = new ReplicantHandler(
 
 The HttpRequestMessage used can be customized using a callback.
 
+ * The HTTP method and the content are part of the cache key, so requests that differ in either are cached separately. Request headers are not part of the cache key, except the `Content-Type`, `Content-Encoding`, and `Content-Language` of any content.
+ * The callback runs on every call, including when the response comes from the cache, and again for each retry.
+ * The request and its content are disposed after use, so the callback must create new content each time it runs.
+
 <!-- snippet: ModifyRequest -->
 <a id='snippet-ModifyRequest'></a>
 ```cs
@@ -588,7 +593,7 @@ graph TD
     Request[Incoming HTTP Request]
     IsCacheableMethod{GET, HEAD<br/>or QUERY?}
     Passthrough[Pass through to server]
-    CacheExists{Cached file exists<br/>for method and URI?<br/>QUERY: and content?}
+    CacheExists{Cached file exists<br/>for method, URI,<br/>and content?}
     SendNew[Send request to server]
     IsSuccess{Response 2xx?}
     Is404{HTTP 404?}
@@ -672,7 +677,7 @@ When storing a response, the cache expiry is derived from response headers in th
 
 The expiry is persisted as the cached file's **last-write-time** in the filesystem. "No expiry information" and "already expired" are stored as distinct dates, and both revalidate.
 
-`GET`, `HEAD`, and `QUERY` responses for the same URI are cached separately, as are `QUERY` responses for different content. When a response is stored, any previously cached entries for the same request are removed, so revalidation always uses the latest `ETag` and `Last-Modified`.
+Responses for the same URI are cached separately for each HTTP method, and for each distinct request content. When a response is stored, any previously cached entries for the same request are removed, so revalidation always uses the latest `ETag` and `Last-Modified`.
 
 ### Conditional request headers
 

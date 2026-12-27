@@ -4,17 +4,16 @@ readonly struct CacheKey
     // HttpMethod.Query only exists from net10
     static HttpMethod query = new("QUERY");
 
-    // The request headers that say how to read the content, so the same bytes can be a different query
+    // The request headers that say how to read the content, so the same bytes can be a different request
     static string[] contentHeaderNames = ["Content-Type", "Content-Encoding", "Content-Language"];
 
     public Uri Uri { get; }
     public string KeyHash { get; }
 
-    // True when the request is known to be a GET, so a stored HEAD response must not answer it.
-    // See CacheStore.IsHeadResponse
+    // A HEAD response must not answer a GET. See CacheStore.IsHeadResponse
     public bool RejectsHeadResponse { get; }
 
-    CacheKey(Uri uri, string keyHash, bool rejectsHeadResponse)
+    CacheKey(Uri uri, string keyHash, bool rejectsHeadResponse = false)
     {
         Uri = uri;
         KeyHash = keyHash;
@@ -22,32 +21,33 @@ readonly struct CacheKey
     }
 
     // Only the URI is hashed. Caches already on disk are named this way, so it must not change.
-    public static CacheKey ForGet(Uri uri, bool rejectsHeadResponse = true) =>
-        new(uri, Hash.Compute(uri.AbsoluteUri), rejectsHeadResponse);
+    public static CacheKey ForGet(Uri uri) =>
+        new(uri, Hash.Compute(uri.AbsoluteUri), rejectsHeadResponse: true);
 
     // An absolute URI cannot contain a space, so this never matches the key of a GET
-    public static CacheKey ForHead(Uri uri) =>
-        new(uri, Hash.Compute($"HEAD {uri.AbsoluteUri}"), false);
+    static CacheKey ForHead(Uri uri) =>
+        new(uri, Hash.Compute($"HEAD {uri.AbsoluteUri}"));
 
-    // The content is part of the key https://www.rfc-editor.org/rfc/rfc10008#section-2.7
-    // It is hashed as is. Normalizing it could give two different queries the same key.
+    // For QUERY, and any other request with content. The content is part of the key
+    // https://www.rfc-editor.org/rfc/rfc10008#section-2.7
+    // It is hashed as is. Normalizing it could give two different requests the same key.
     // SHA256 rather than the SHA1 of the other keys, since content can come from anywhere. The longer
-    // hash also means this never matches the key of a GET or HEAD.
-    static CacheKey ForQuery(Uri uri, HttpContentHeaders? headers, byte[] content)
+    // hash also means this never matches the key of a GET or HEAD without content.
+    static CacheKey ForContent(HttpMethod method, Uri uri, HttpContentHeaders? headers, byte[] content)
     {
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        hash.AppendData(DescribeQuery(uri, headers));
+        hash.AppendData(Describe(method, uri, headers));
         hash.AppendData(content);
-        return new(uri, Convert.ToHexStringLower(hash.GetHashAndReset()), false);
+        return new(uri, Convert.ToHexStringLower(hash.GetHashAndReset()));
     }
 
     // BinaryWriter prefixes each string with its length, and each header has a count of its values,
     // so no two combinations of parts give the same bytes. The content follows, and needs no length since it is last.
-    static byte[] DescribeQuery(Uri uri, HttpContentHeaders? headers)
+    static byte[] Describe(HttpMethod method, Uri uri, HttpContentHeaders? headers)
     {
         using var stream = new MemoryStream();
         using var writer = new BinaryWriter(stream, Encoding.UTF8);
-        writer.Write(query.Method);
+        writer.Write(method.Method);
         writer.Write(uri.AbsoluteUri);
         foreach (var name in contentHeaderNames)
         {
@@ -69,52 +69,54 @@ readonly struct CacheKey
         return stream.ToArray();
     }
 
+    // The methods that ReplicantHandler caches
     public static bool IsCacheable(HttpMethod method) =>
         method == HttpMethod.Get ||
         method == HttpMethod.Head ||
         method == query;
 
-    // ReadAsByteArrayAsync buffers the content, so it can still be sent, and sent again by a retry
-    public static async ValueTask<CacheKey> FromRequestAsync(HttpRequestMessage request, Cancel cancel)
+    // The uri is passed in since the URI of the request can differ from the one that was asked for.
+    // ReadAsByteArrayAsync buffers the content, so it can still be sent, and sent again by a retry.
+    public static async ValueTask<CacheKey> FromRequestAsync(HttpRequestMessage request, Uri uri, Cancel cancel)
     {
-        if (request.Method != query)
+        var content = request.Content;
+        // ReSharper disable once ConditionIsAlwaysTrueOrFalseAccordingToNullableAPIContract
+        if (content == null)
         {
-            return FromGetOrHead(request);
+            return ForNoContent(request.Method, uri);
         }
 
-        // ReSharper disable once ConditionIsAlwaysTrueOrFalseAccordingToNullableAPIContract
-        var content = request.Content == null ? [] : await request.Content.ReadAsByteArrayAsync(cancel);
-        return ForQuery(request.RequestUri!, request.Content?.Headers, content);
+        var bytes = await content.ReadAsByteArrayAsync(cancel);
+        return ForContent(request.Method, uri, content.Headers, bytes);
     }
-
-#if NET8_0_OR_GREATER
 
     // There is no public way to buffer content synchronously. Task.Run stops the content from
     // capturing the SynchronizationContext of this thread, which would deadlock since this thread blocks.
-    public static CacheKey FromRequest(HttpRequestMessage request, Cancel cancel)
+    public static CacheKey FromRequest(HttpRequestMessage request, Uri uri, Cancel cancel)
     {
-        if (request.Method != query)
+        var content = request.Content;
+        // ReSharper disable once ConditionIsAlwaysTrueOrFalseAccordingToNullableAPIContract
+        if (content == null)
         {
-            return FromGetOrHead(request);
+            return ForNoContent(request.Method, uri);
         }
 
-        var requestContent = request.Content;
-        var content = requestContent == null
-            ? []
-            : Task.Run(() => requestContent.ReadAsByteArrayAsync(cancel), cancel).GetAwaiter().GetResult();
-        return ForQuery(request.RequestUri!, requestContent?.Headers, content);
+        var bytes = Task.Run(() => content.ReadAsByteArrayAsync(cancel), cancel).GetAwaiter().GetResult();
+        return ForContent(request.Method, uri, content.Headers, bytes);
     }
 
-#endif
-
-    static CacheKey FromGetOrHead(HttpRequestMessage request)
+    static CacheKey ForNoContent(HttpMethod method, Uri uri)
     {
-        var uri = request.RequestUri!;
-        if (request.Method == HttpMethod.Head)
+        if (method == HttpMethod.Get)
+        {
+            return ForGet(uri);
+        }
+
+        if (method == HttpMethod.Head)
         {
             return ForHead(uri);
         }
 
-        return ForGet(uri);
+        return ForContent(method, uri, null, []);
     }
 }

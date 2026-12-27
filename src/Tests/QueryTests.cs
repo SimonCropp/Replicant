@@ -46,7 +46,7 @@ public class QueryTests
     [Arguments(true)]
     public async Task SameQuery_IsServedFromCache(bool sync)
     {
-        var server = new QueryServer();
+        var server = new EchoServer();
         using var handler = new ReplicantHandler(CachePath($"SameQuery_{sync}"), server);
         using var client = new HttpClient(handler);
 
@@ -61,7 +61,7 @@ public class QueryTests
     [Arguments(true)]
     public async Task DifferentQueries_AreCachedSeparately(bool sync)
     {
-        var server = new QueryServer();
+        var server = new EchoServer();
         using var handler = new ReplicantHandler(CachePath($"DifferentQueries_{sync}"), server);
         using var client = new HttpClient(handler);
 
@@ -127,8 +127,8 @@ public class QueryTests
         var hashes = new List<string>();
         foreach (var request in requests)
         {
-            var key = await CacheKey.FromRequestAsync(request, default);
-            await Assert.That(CacheKey.FromRequest(request, default).KeyHash).IsEqualTo(key.KeyHash);
+            var key = await CacheKey.FromRequestAsync(request, request.RequestUri!, default);
+            await Assert.That(CacheKey.FromRequest(request, request.RequestUri!, default).KeyHash).IsEqualTo(key.KeyHash);
             hashes.Add(key.KeyHash);
         }
 
@@ -149,7 +149,7 @@ public class QueryTests
     [Arguments(true)]
     public async Task QueryGetAndHead_AreCachedSeparately(bool sync)
     {
-        var server = new QueryServer();
+        var server = new EchoServer();
         using var handler = new ReplicantHandler(CachePath($"QueryGetAndHead_{sync}"), server);
         using var client = new HttpClient(handler);
 
@@ -170,7 +170,7 @@ public class QueryTests
     public async Task Expired_IsRevalidated(bool sync)
     {
         var path = CachePath($"Expired_{sync}");
-        var server = new QueryServer
+        var server = new EchoServer
         {
             Etag = "\"v1\""
         };
@@ -203,7 +203,7 @@ public class QueryTests
     public async Task Retry_ResendsContent(bool sync)
     {
         var path = CachePath($"Retry_{sync}");
-        var server = new QueryServer
+        var server = new EchoServer
         {
             Failures = 2
         };
@@ -228,7 +228,7 @@ public class QueryTests
     public async Task Error_IsReturnedAndNotCached()
     {
         var path = CachePath();
-        var server = new QueryServer
+        var server = new EchoServer
         {
             Failures = 1
         };
@@ -245,7 +245,7 @@ public class QueryTests
     public async Task StaleIfError_ReturnsStale()
     {
         var path = CachePath();
-        var server = new QueryServer();
+        var server = new EchoServer();
         using var handler = new ReplicantHandler(path, server, staleIfError: true);
         using var client = new HttpClient(handler);
 
@@ -260,7 +260,7 @@ public class QueryTests
     [Test]
     public async Task Cache404_IsCached()
     {
-        var server = new QueryServer
+        var server = new EchoServer
         {
             Status = HttpStatusCode.NotFound
         };
@@ -280,7 +280,7 @@ public class QueryTests
     public async Task MinFreshness_SkipsRevalidation()
     {
         var path = CachePath();
-        var server = new QueryServer();
+        var server = new EchoServer();
         using var handler = new ReplicantHandler(path, server, minFreshness: TimeSpan.FromHours(1));
         using var client = new HttpClient(handler);
 
@@ -294,7 +294,7 @@ public class QueryTests
     [Test]
     public async Task AlwaysRevalidate_IgnoresFreshness()
     {
-        var server = new QueryServer
+        var server = new EchoServer
         {
             Etag = "\"v1\""
         };
@@ -310,7 +310,7 @@ public class QueryTests
     [Test]
     public async Task Sync_DoesNotDeadlock()
     {
-        var server = new QueryServer();
+        var server = new EchoServer();
         using var handler = new ReplicantHandler(CachePath(), server);
         using var client = new HttpClient(handler);
         var status = new TaskCompletionSource<HttpStatusCode>();
@@ -362,78 +362,6 @@ public class QueryTests
 
     static void Expire(string path) =>
         File.SetLastWriteTimeUtc(Directory.GetFiles(path, "*.bin").Single(), DateTime.UtcNow.AddDays(-1));
-
-    // Answers with the method and content it received, and how many requests it had received by then.
-    // Reads the content the way HttpClientHandler does.
-    class QueryServer :
-        HttpMessageHandler
-    {
-        public string? Etag { get; set; }
-        public int Failures { get; set; }
-        public HttpStatusCode Status { get; set; } = HttpStatusCode.OK;
-        public List<string> Received { get; } = [];
-
-        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, Cancel cancel)
-        {
-            using var stream = new MemoryStream();
-            if (request.Content != null)
-            {
-                await request.Content.CopyToAsync(stream, cancel);
-            }
-
-            return Respond(request, stream);
-        }
-
-        protected override HttpResponseMessage Send(HttpRequestMessage request, Cancel cancel)
-        {
-            using var stream = new MemoryStream();
-            request.Content?.CopyTo(stream, null, cancel);
-            return Respond(request, stream);
-        }
-
-        HttpResponseMessage Respond(HttpRequestMessage request, MemoryStream stream)
-        {
-            var received = $"{request.Method} {Encoding.UTF8.GetString(stream.ToArray())}";
-            var ifNoneMatch = request.Headers.IfNoneMatch.SingleOrDefault()?.Tag;
-            var description = received;
-            if (ifNoneMatch != null)
-            {
-                description += $" If-None-Match:{ifNoneMatch}";
-            }
-
-            if (request.Headers.IfModifiedSince != null)
-            {
-                description += " If-Modified-Since";
-            }
-
-            Received.Add(description);
-
-            if (Failures > 0)
-            {
-                Failures--;
-                return new(HttpStatusCode.ServiceUnavailable)
-                {
-                    Content = new StringContent("error")
-                };
-            }
-
-            var notModified = Etag != null && ifNoneMatch == Etag;
-            var response = new HttpResponseMessage(notModified ? HttpStatusCode.NotModified : Status)
-            {
-                Content = new StringContent(notModified ? "" : $"{received} #{Received.Count}"),
-                Headers =
-                {
-                    CacheControl = CacheHeaders.OneDay
-                }
-            };
-            if (Etag != null)
-            {
-                response.Headers.ETag = new(Etag);
-            }
-
-            return response;
-        }
-    }
 
     class ReadOnceStream(string content) :
         MemoryStream(Encoding.UTF8.GetBytes(content))

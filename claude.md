@@ -47,7 +47,7 @@ Tests target net10.0 only. The library targets net48, net8.0, net9.0, and net10.
 - `CacheSession` — mid-level cache protocol orchestrator; captures `staleIfError` as instance state
 - `CacheStore` — low-level disk I/O, file management, purge timer. Only one instance per directory is allowed (throws `InvalidOperationException` on duplicate)
 - `Result` — wraps a download outcome (file reference or HttpResponseMessage) with cache state flags
-- `CacheKey` — identifies a cached response: the URI plus the hash that names its files. The hash for GET is of the URI alone, and must stay that way so existing caches remain valid. HEAD adds the method. QUERY adds the method, the headers that describe the content, and the content
+- `CacheKey` — identifies a cached response: the URI plus the hash that names its files. The hash for GET is of the URI alone, and must stay that way so existing caches remain valid. HEAD adds the method. QUERY, and any request with content, adds the method, the headers that describe the content, and the content. `HttpCache` and `ReplicantHandler` both build it from the request, so they agree
 - `FilePair` — manages paired `{content.bin, metadata.json}` cache files
 - `Timestamp` — parses/generates cache filenames: `{keyhash}_{timestamp}_{etag}.bin`
 - `MetaData` — JSON-serialized HTTP headers stored alongside cached content
