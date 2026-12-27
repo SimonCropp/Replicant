@@ -25,15 +25,19 @@
             .Select(_ => new KeyValuePair<string, List<string>>(_.Key, _.Value.ToList()))
             .ToList();
 
+    // Every lookup reads the metadata. Sharing delete lets the entry be purged at the same time.
+    static FileStream OpenShared(string path) =>
+        new(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+
     public static MetaData ReadMeta(string path)
     {
-        using var stream = File.OpenRead(path);
+        using var stream = OpenShared(path);
         return JsonSerializer.Deserialize<MetaData>(stream)!;
     }
 
     public static async ValueTask<MetaData> ReadMetaAsync(string path)
     {
-        using var stream = File.OpenRead(path);
+        using var stream = OpenShared(path);
         var data = await JsonSerializer.DeserializeAsync<MetaData>(stream);
         return data!;
     }

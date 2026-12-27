@@ -25,13 +25,13 @@
         request.AddIfNoneMatch(Etag);
     }
 
-    public static Timestamp FromResponse(CacheKey key, HttpResponseMessage response)
+    public static Timestamp FromResponse(string uriHash, HttpResponseMessage response)
     {
         var now = DateTime.UtcNow;
         var etag = Etag.FromResponse(response);
         var expiry = response.GetExpiry(now);
         var modified = response.GetLastModified(now);
-        return new(expiry, modified, etag, key.KeyHash);
+        return new(expiry, modified, etag, uriHash);
     }
 
     public static Timestamp FromPath(string path)

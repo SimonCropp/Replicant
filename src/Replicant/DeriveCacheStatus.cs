@@ -26,7 +26,7 @@
             response.EnsureSuccess();
         }
 
-        if (response.IsNoStore())
+        if (response.IsNotStorable())
         {
             return CacheStatus.NoStore;
         }

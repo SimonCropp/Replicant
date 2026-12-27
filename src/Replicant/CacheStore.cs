@@ -46,32 +46,75 @@ class CacheStore
         timer = new(_ => PurgeOldAndReschedule(), null, this.purgeInterval, ignoreTimeSpan);
     }
 
-    public FilePair? FindContentFile(CacheKey key)
+    // Selects the stored response for a request https://www.rfc-editor.org/rfc/rfc9111#section-4.1
+    // The headers are only asked for when a response for the key varies on them.
+    public CacheMatch? FindMatch(CacheKey key, Func<RequestHeaders> getHeaders)
     {
-        var copies = GetCopies(key.KeyHash);
-
-        if (copies.Count == 0)
+        FilePair? plain = null;
+        foreach (var (pair, variant) in GetVariants(key))
         {
-            return null;
+            if (variant == null)
+            {
+                plain = pair;
+                continue;
+            }
+
+            // What to compare is read from each response, since a server can change what it varies on
+            if (TryReadMeta(pair) is { } meta &&
+                getHeaders().GetVariant(key, Vary.FromMeta(meta)) == variant)
+            {
+                return new(pair);
+            }
         }
 
-        var newest = copies.MaxBy(_ => _.stored);
-        PurgeCopiesStoredBefore(copies, newest.stored);
+        // Only used when no variant matches. The server can leave out Vary when a request does not have the
+        // header, so this can be an answer to such a request.
+        return plain == null ? null : MatchPlain(plain.Value, key);
+    }
+
+    // A response stored without a variant answers every request for the key
+    static CacheMatch? MatchPlain(FilePair pair, CacheKey key)
+    {
+        if (TryReadMeta(pair) is not { } meta)
+        {
+            return new(pair);
+        }
 
         if (key.RejectsHeadResponse &&
-            IsHeadResponse(newest.pair))
+            IsHeadResponse(pair, meta))
         {
-            TryPurge(newest.pair);
+            TryPurge(pair);
             return null;
         }
 
-        return newest.pair;
+        var vary = Vary.FromMeta(meta);
+        if (vary.IsAny)
+        {
+            return new(pair, mustConfirm: true, canConfirm: !Timestamp.FromPath(pair.Content).Etag.IsEmpty);
+        }
+
+        // It varies, but the request it answered is not known: it was stored by a version that did not record
+        // that, or by AddItem. A 304 would make it fresh for every request again, so it is replaced instead.
+        return new(pair, canConfirm: vary.IsEmpty);
+    }
+
+    static MetaData? TryReadMeta(FilePair pair)
+    {
+        try
+        {
+            return MetaData.ReadMeta(pair.Meta);
+        }
+        catch (Exception exception)
+        {
+            HttpCache.LogError($"Could not read metadata. Path: {pair.Meta}. Error: {exception.Message}");
+            return null;
+        }
     }
 
     // HEAD and GET used to share a key, so an entry written then can hold a HEAD response where a GET finds it.
     // No content but a Content-Length above zero means it answered a HEAD. A HEAD response that had no
     // Content-Length looks the same as an empty GET response, so it is not detected.
-    static bool IsHeadResponse(FilePair pair)
+    static bool IsHeadResponse(FilePair pair, MetaData meta)
     {
         try
         {
@@ -80,7 +123,7 @@ class CacheStore
                 return false;
             }
 
-            return MetaData.ReadMeta(pair.Meta)
+            return meta
                 .ContentHeaders
                 .Any(_ => _.Key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase) &&
                           _.Value.Any(value => long.TryParse(value, out var length) && length > 0));
@@ -92,11 +135,56 @@ class CacheStore
         }
     }
 
+    // The newest copy of each variant for the key, newest first. The older copies are purged.
+    List<(FilePair pair, string? variant)> GetVariants(CacheKey key)
+    {
+        var variants = new List<(FilePair pair, string? variant, DateTime stored)>();
+        var hash = key.KeyHash;
+        // The longer hash of a request with content could start with the hash of one without
+        var groups = Directory
+            .EnumerateFiles(directory, $"{hash}*.bin")
+            .Where(_ => Path.GetFileName(_)[hash.Length] is '_' or '-')
+            .GroupBy(GetVariant);
+        foreach (var group in groups)
+        {
+            var copies = WithStoredTime(group);
+            var newest = copies.MaxBy(_ => _.stored);
+            PurgeCopiesStoredBefore(copies, newest.stored);
+            variants.Add((newest.pair, group.Key, newest.stored));
+        }
+
+        return variants
+            .OrderByDescending(_ => _.stored)
+            .Select(_ => (_.pair, _.variant))
+            .ToList();
+    }
+
+    static string? GetVariant(string path)
+    {
+        var name = Path.GetFileName(path);
+        var hash = name[..name.IndexOf('_')];
+        var separator = hash.IndexOf('-');
+        return separator == -1 ? null : hash[(separator + 1)..];
+    }
+
+    // What the file names of a response start with. A response with a Vary header gets the variant too, so that
+    // responses to different requests are kept side by side.
+    // There are no request headers when the response is from AddItem, and then it answers every request.
+    static string GetFileHash(HttpResponseMessage response, CacheKey key, RequestHeaders? headers)
+    {
+        var vary = Vary.FromResponse(response);
+        if (headers == null || vary.IsEmpty || vary.IsAny)
+        {
+            return key.KeyHash;
+        }
+
+        return $"{key.KeyHash}-{headers.GetVariant(key, vary)}";
+    }
+
     // Each stored response gets a file name from its Last-Modified and ETag, so storing a newer
     // response for a key does not replace the older copy. Order the copies by when they were stored.
-    List<(FilePair pair, DateTime stored)> GetCopies(string hash) =>
-        Directory
-            .EnumerateFiles(directory, $"{hash}_*.bin")
+    static List<(FilePair pair, DateTime stored)> WithStoredTime(IEnumerable<string> contentFiles) =>
+        contentFiles
             .Select(FilePair.FromContentFile)
             .Select(_ => (_, _.GetStoredTime()))
             .ToList();
@@ -109,6 +197,29 @@ class CacheStore
             {
                 TryPurge(copy.pair);
             }
+        }
+    }
+
+    // An item from AddItem answers every request, so the variants stored before it must not be used instead
+    public void PurgeVariants(CacheKey key, FilePair added)
+    {
+        var stored = added.GetStoredTime();
+        foreach (var variant in WithStoredTime(Directory.EnumerateFiles(directory, $"{key.KeyHash}-*.bin")))
+        {
+            if (variant.stored <= stored)
+            {
+                TryPurge(variant.pair);
+            }
+        }
+    }
+
+    // The new response can be stored as another variant than the one it replaces, and then storing it leaves the old one
+    public static void PurgeReplaced(FilePair replaced, FilePair replacement)
+    {
+        if (replaced.Content != replacement.Content &&
+            File.Exists(replaced.Content))
+        {
+            TryPurge(replaced);
         }
     }
 
@@ -182,18 +293,18 @@ class CacheStore
     }
 
     public Task<FilePair> StoreResponseAsync(
-        HttpResponseMessage response, CacheKey key, Cancel cancel)
+        HttpResponseMessage response, CacheKey key, RequestHeaders? headers, Cancel cancel)
     {
-        var timestamp = Timestamp.FromResponse(key, response);
+        var timestamp = Timestamp.FromResponse(GetFileHash(response, key, headers), response);
         var meta = MetaData.FromEnumerables(
             key.Uri.AbsoluteUri, response.Headers, response.Content.Headers, response.TrailingHeaders(), response.StatusCode);
         return AddItemAsync(cancel, c => response.Content.ReadAsStreamAsync(c), meta, timestamp);
     }
 
     public FilePair StoreResponse(
-        HttpResponseMessage response, CacheKey key, Cancel cancel)
+        HttpResponseMessage response, CacheKey key, RequestHeaders? headers, Cancel cancel)
     {
-        var timestamp = Timestamp.FromResponse(key, response);
+        var timestamp = Timestamp.FromResponse(GetFileHash(response, key, headers), response);
         var meta = MetaData.FromEnumerables(
             key.Uri.AbsoluteUri, response.Headers, response.Content.Headers, response.TrailingHeaders(), response.StatusCode);
         using var stream = response.Content.ReadAsStream(cancel);
@@ -231,7 +342,8 @@ class CacheStore
         }
 
         var pair = new FilePair(contentFile, metaFile);
-        PurgeCopiesStoredBefore(GetCopies(timestamp.UriHash), pair.GetStoredTime());
+        var copies = WithStoredTime(Directory.EnumerateFiles(directory, $"{timestamp.UriHash}_*.bin"));
+        PurgeCopiesStoredBefore(copies, pair.GetStoredTime());
         return pair;
     }
 
@@ -284,6 +396,15 @@ class CacheStore
 
     static DateTimeOffset? GetRefreshedExpiry(HttpResponseMessage stored, HttpResponseMessage notModified)
     {
+        // The response now varies on a header that it did not when it was stored, so it cannot be told which
+        // requests it answers. Leave it expired, so each use asks the server.
+        if (Vary.FromResponse(notModified).Names
+            .Except(Vary.FromResponse(stored).Names)
+            .Any())
+        {
+            return DateTimeOffset.MinValue;
+        }
+
         ReplaceHeaders(stored.Headers, notModified.Headers);
         // ReSharper disable once ConditionIsAlwaysTrueOrFalseAccordingToNullableAPIContract
         if (notModified.Content != null)

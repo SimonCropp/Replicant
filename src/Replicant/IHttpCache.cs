@@ -5,8 +5,10 @@
 /// </summary>
 /// <remarks>
 /// Members that take a <c>modifyRequest</c> run it on every call, including when the response comes from the cache,
-/// and again for each retry. The method and the content it sets are part of the cache key; request headers are not.
+/// and again for each retry. The method and the content it sets are part of the cache key. A request header it sets
+/// matters only when the Vary header of the cached response names it.
 /// The request and its content are disposed after use, so it must create new content each time it runs.
+/// An item that is added manually is used for every GET of its URI, even if the response has a Vary header.
 /// </remarks>
 public interface IHttpCache:
     IDisposable,
