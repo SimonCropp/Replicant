@@ -127,6 +127,38 @@ var response = await client.GetAsync("https://example.com");
 `HttpCache` still throws `HttpRequestException` for non-success responses.
 
 
+#### QUERY requests
+
+`ReplicantHandler` caches responses to [QUERY](https://www.rfc-editor.org/rfc/rfc10008) requests, in addition to `GET` and `HEAD`. All options (`staleIfError`, `cache404`, `maxRetries`, `minFreshness`, and `alwaysRevalidate`) apply to them.
+
+<!-- snippet: QueryUsage -->
+<a id='snippet-QueryUsage'></a>
+```cs
+var handler = new ReplicantHandler(cacheDirectory)
+{
+    InnerHandler = new HttpClientHandler()
+};
+using var client = new HttpClient(handler);
+using var request = new HttpRequestMessage(
+    new("QUERY"),
+    "https://example.com/contacts")
+{
+    Content = new StringContent(
+        "select surname, givenname limit 10",
+        Encoding.UTF8,
+        "application/sql")
+};
+using var response = await client.SendAsync(request);
+```
+<sup><a href='/src/Tests/QueryTests.cs#L23-L41' title='Snippet source file'>snippet source</a> | <a href='#snippet-QueryUsage' title='Start of snippet'>anchor</a></sup>
+<!-- endSnippet -->
+
+ * A cached response is used only when the URI, the content, and the `Content-Type`, `Content-Encoding`, and `Content-Language` headers are all the same. Content is compared byte for byte, so the same JSON with different whitespace is a different query.
+ * Each distinct query is a separate entry, and counts toward `maxEntries`.
+ * The request content is buffered in memory before it is sent, since it is part of the cache key.
+ * `HttpCache` does not support `QUERY`.
+
+
 ### DelegatingHandler with HttpClientFactory
 
 ReplicantHandler integrates with [HttpClientFactory](https://docs.microsoft.com/en-us/dotnet/architecture/microservices/implement-resilient-applications/use-httpclientfactory-to-implement-resilient-http-requests) using `AddHttpMessageHandler`:
@@ -275,7 +307,7 @@ response.EnsureSuccessStatusCode();
 
  * `staleIfError: true` pairs naturally with the circuit breaker — when the breaker is open and `BrokenCircuitException` bubbles up, Replicant can serve the last successful response rather than failing outright.
  * `ReplicantHandler` has its own `maxRetries` parameter. Leave it at the default of `0` when retries are delegated to the resilience pipeline, to avoid double-retry.
- * Only `GET` and `HEAD` go through the cache path; other verbs bypass `ReplicantHandler` and hit the resilience pipeline directly.
+ * Only `GET`, `HEAD`, and `QUERY` go through the cache path; other verbs bypass `ReplicantHandler` and hit the resilience pipeline directly.
 
 
 ### HybridCache support
@@ -554,9 +586,9 @@ graph TD
 ```mermaid
 graph TD
     Request[Incoming HTTP Request]
-    IsGetOrHead{GET or HEAD?}
+    IsCacheableMethod{GET, HEAD<br/>or QUERY?}
     Passthrough[Pass through to server]
-    CacheExists{Cached file<br/>exists for method<br/>and URI?}
+    CacheExists{Cached file exists<br/>for method and URI?<br/>QUERY: and content?}
     SendNew[Send request to server]
     IsSuccess{Response 2xx?}
     Is404{HTTP 404?}
@@ -583,9 +615,9 @@ graph TD
     IsCache404Revalidate{cache404<br/>enabled?}
     IsStaleIfErrorRevalidate{staleIfError<br/>enabled?}
 
-    Request --> IsGetOrHead
-    IsGetOrHead -->|No| Passthrough
-    IsGetOrHead -->|Yes| CacheExists
+    Request --> IsCacheableMethod
+    IsCacheableMethod -->|No| Passthrough
+    IsCacheableMethod -->|Yes| CacheExists
     CacheExists -->|No| SendNew
     SendNew --> IsSuccess
     IsSuccess -->|No| Is404
@@ -640,7 +672,7 @@ When storing a response, the cache expiry is derived from response headers in th
 
 The expiry is persisted as the cached file's **last-write-time** in the filesystem. "No expiry information" and "already expired" are stored as distinct dates, and both revalidate.
 
-`HEAD` and `GET` responses for the same URI are cached separately. When a response is stored, any previously cached entries for the same method and URI are removed, so revalidation always uses the latest `ETag` and `Last-Modified`.
+`GET`, `HEAD`, and `QUERY` responses for the same URI are cached separately, as are `QUERY` responses for different content. When a response is stored, any previously cached entries for the same request are removed, so revalidation always uses the latest `ETag` and `Last-Modified`.
 
 ### Conditional request headers
 
