@@ -1,15 +1,17 @@
 ﻿readonly struct Result :
     IDisposable
 {
-    public FilePair? File { get; }
+    readonly CacheEntry? entry;
+
+    public FilePair? File => entry?.File;
     public HttpResponseMessage? Response { get; }
     public bool Revalidated { get; }
     public bool Stored { get; }
     public bool FromDisk { get; }
 
-    public Result(FilePair file, bool revalidated, bool stored)
+    public Result(CacheEntry entry, bool revalidated, bool stored)
     {
-        File = file;
+        this.entry = entry;
         Revalidated = revalidated;
         Stored = stored;
         FromDisk = true;
@@ -18,7 +20,7 @@
 
     public Result(HttpResponseMessage response)
     {
-        File = null;
+        entry = null;
         Response = response;
         Revalidated = true;
         Stored = false;
@@ -29,39 +31,41 @@
     {
         if (Response == null)
         {
-            return FileEx.OpenRead(File!.Value.Content);
+            return entry!.Content;
         }
 
         var stream = await Response.Content.ReadAsStreamAsync(cancel);
         return new StreamWithCleanup(stream, this);
     }
 
-    public Task<byte[]> AsBytesAsync(Cancel cancel)
+    public async Task<byte[]> AsBytesAsync(Cancel cancel)
     {
         if (Response == null)
         {
-            return System.IO.File.ReadAllBytesAsync(File!.Value.Content, cancel);
+            var bytes = new byte[entry!.Content.Length];
+            await entry.Content.ReadExactlyAsync(bytes, cancel);
+            return bytes;
         }
 
-        return Response.Content.ReadAsByteArrayAsync(cancel);
+        return await Response.Content.ReadAsByteArrayAsync(cancel);
     }
 
-    public Task<string> AsStringAsync(Cancel cancel)
+    public async Task<string> AsStringAsync(Cancel cancel)
     {
         if (Response == null)
         {
-            return System.IO.File.ReadAllTextAsync(File!.Value.Content, cancel);
+            using var reader = new StreamReader(entry!.Content);
+            return await reader.ReadToEndAsync(cancel);
         }
 
-        return Response.Content.ReadAsStringAsync(cancel);
+        return await Response.Content.ReadAsStringAsync(cancel);
     }
 
     public async Task ToStreamAsync(Stream stream, Cancel cancel)
     {
         if (Response == null)
         {
-            using var openRead = FileEx.OpenRead(File!.Value.Content);
-            await openRead.CopyToAsync(stream, cancel);
+            await entry!.Content.CopyToAsync(stream, cancel);
             return;
         }
 
@@ -70,21 +74,15 @@
 
     public async Task ToFileAsync(string path, Cancel cancel)
     {
-        if (Response == null)
-        {
-            System.IO.File.Copy(File!.Value.Content, path, true);
-            return;
-        }
-
         using var stream = FileEx.OpenWrite(path);
-        await Response.Content.CopyToAsync(stream, cancel);
+        await ToStreamAsync(stream, cancel);
     }
 
     public Stream AsStream(Cancel cancel = default)
     {
         if (Response == null)
         {
-            return FileEx.OpenRead(File!.Value.Content);
+            return entry!.Content;
         }
 
         var stream = Response.Content.ReadAsStream(cancel);
@@ -95,7 +93,9 @@
     {
         if (Response == null)
         {
-            return System.IO.File.ReadAllBytes(File!.Value.Content);
+            var bytes = new byte[entry!.Content.Length];
+            entry.Content.ReadExactly(bytes);
+            return bytes;
         }
 
         var contentLength = Response.Content.Headers.ContentLength;
@@ -120,7 +120,8 @@
     {
         if (Response == null)
         {
-            return System.IO.File.ReadAllText(File!.Value.Content);
+            using var contentReader = new StreamReader(entry!.Content);
+            return contentReader.ReadToEnd();
         }
 
         using var stream = Response.Content.ReadAsStream(cancel);
@@ -136,51 +137,25 @@
             return;
         }
 
-        using var openRead = FileEx.OpenRead(File!.Value.Content);
-        openRead.CopyTo(stream);
+        entry!.Content.CopyTo(stream);
     }
 
     public void ToFile(string path, Cancel cancel = default)
     {
-        if (Response == null)
-        {
-            System.IO.File.Copy(File!.Value.Content, path, true);
-            return;
-        }
-
         using var stream = FileEx.OpenWrite(path);
-        Response.Content.CopyTo(stream, cancel);
+        ToStream(stream, cancel);
     }
 
-    public HttpResponseMessage AsResponseMessage()
+    // Owns the content, so it must be disposed instead of this
+    public HttpResponseMessage AsResponseMessage() =>
+        Response ?? entry!.ToResponse();
+
+    public Task<HttpResponseMessage> AsResponseMessageAsync() =>
+        Task.FromResult(AsResponseMessage());
+
+    public void Dispose()
     {
-        if (Response != null)
-        {
-            return Response;
-        }
-
-        var response = new HttpResponseMessage
-        {
-            Content = new StreamContent(FileEx.OpenRead(File!.Value.Content))
-        };
-        MetaData.ApplyToResponse(File!.Value.Meta, response);
-        return response;
-    }
-    public async Task<HttpResponseMessage> AsResponseMessageAsync()
-    {
-        if (Response != null)
-        {
-            return Response;
-        }
-
-        var response = new HttpResponseMessage
-        {
-            Content = new StreamContent(FileEx.OpenRead(File!.Value.Content))
-        };
-        await MetaData.ApplyToResponseAsync(File!.Value.Meta, response);
-        return response;
-    }
-
-    public void Dispose() =>
+        entry?.Dispose();
         Response?.Dispose();
+    }
 }

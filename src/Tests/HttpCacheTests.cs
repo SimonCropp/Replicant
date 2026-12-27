@@ -124,9 +124,10 @@ public class HttpCacheTests
         using var cacheDirectory = new TempDirectory();
         var httpCache = new HttpCache(cacheDirectory);
         using var result = await httpCache.DownloadAsync("https://httpbin.org/status/200");
-        using (await result.AsResponseMessageAsync())
+        var filePair = result.File!.Value;
+        // Does not share delete, as another program could do
+        using (new FileStream(filePair.Content, FileMode.Open, FileAccess.Read, FileShare.Read))
         {
-            var filePair = result.File!.Value;
             filePair.PurgeItem();
             await Assert.That(filePair.Exists()).IsTrue();
         }
@@ -137,13 +138,14 @@ public class HttpCacheTests
     {
         using var cacheDirectory = new TempDirectory();
         var httpCache = new HttpCache(cacheDirectory);
-        var result = await httpCache.DownloadAsync("https://httpbin.org/status/200");
-
-        using (await result.AsResponseMessageAsync())
+        using var result = await httpCache.DownloadAsync("https://httpbin.org/status/200");
+        var filePair = result.File!.Value;
+        using (new FileStream(filePair.Meta, FileMode.Open, FileAccess.Read, FileShare.Read))
         {
-            var filePair = result.File!.Value;
             filePair.PurgeItem();
-            await Assert.That(filePair.Exists()).IsTrue();
+            // Only the content is looked for, so the entry is gone
+            await Assert.That(File.Exists(filePair.Content)).IsFalse();
+            await Assert.That(File.Exists(filePair.Meta)).IsTrue();
         }
     }
 #endif
@@ -171,6 +173,8 @@ public class HttpCacheTests
         var httpCache = new HttpCache(cacheDirectory);
         var uri = "https://httpbin.org/etag/{etag}";
         var result = await httpCache.DownloadAsync(uri);
+        // Holds the content open, which would stop the lock
+        result.Dispose();
         using (new FileStream(result.File!.Value.Content, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
         {
             result = await httpCache.DownloadAsync(uri);

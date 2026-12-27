@@ -8,6 +8,11 @@ class CacheStore
     Action purgeOldAction;
     TimeSpan purgeInterval;
 
+    // Finding, adding and removing the files of an entry take several steps, so requests for the same key take
+    // turns. Each lock is shared by some of the keys. It is only held to work with files in the cache directory,
+    // never while waiting for the server or getting a client from the caller.
+    object[] locks = Enumerable.Range(0, 64).Select(_ => new object()).ToArray();
+
     static TimeSpan defaultPurgeInterval = TimeSpan.FromMinutes(10);
     static TimeSpan ignoreTimeSpan = TimeSpan.FromMilliseconds(-1);
 
@@ -46,12 +51,39 @@ class CacheStore
         timer = new(_ => PurgeOldAndReschedule(), null, this.purgeInterval, ignoreTimeSpan);
     }
 
+    // The files of an entry are named after the hash of its key, so either gives the same lock
+    object GetLock(string name) =>
+        locks[(name[0] * 31 + name[1]) % locks.Length];
+
+    object GetLock(FilePair pair) =>
+        GetLock(Path.GetFileName(pair.Content));
+
     // Selects the stored response for a request https://www.rfc-editor.org/rfc/rfc9111#section-4.1
     // The headers are only asked for when a response for the key varies on them.
+    // The caller must dispose the entry.
     public CacheMatch? FindMatch(CacheKey key, Func<RequestHeaders> getHeaders)
     {
+        lock (GetLock(key.KeyHash))
+        {
+            var variants = GetVariants(key);
+            if (variants.All(_ => _.variant == null))
+            {
+                return SelectMatch(variants, key, null);
+            }
+        }
+
+        // Can call the clientFunc of the caller, which can take any time, so not while holding the lock
+        var headers = getHeaders();
+        lock (GetLock(key.KeyHash))
+        {
+            return SelectMatch(GetVariants(key), key, headers);
+        }
+    }
+
+    static CacheMatch? SelectMatch(List<(FilePair pair, string? variant)> variants, CacheKey key, RequestHeaders? headers)
+    {
         FilePair? plain = null;
-        foreach (var (pair, variant) in GetVariants(key))
+        foreach (var (pair, variant) in variants)
         {
             if (variant == null)
             {
@@ -61,9 +93,9 @@ class CacheStore
 
             // What to compare is read from each response, since a server can change what it varies on
             if (TryReadMeta(pair) is { } meta &&
-                getHeaders().GetVariant(key, Vary.FromMeta(meta)) == variant)
+                headers!.GetVariant(key, Vary.FromMeta(meta)) == variant)
             {
-                return new(pair);
+                return TryOpen(pair, meta) is { } entry ? new(entry) : null;
             }
         }
 
@@ -77,25 +109,44 @@ class CacheStore
     {
         if (TryReadMeta(pair) is not { } meta)
         {
-            return new(pair);
+            return null;
         }
 
         if (key.RejectsHeadResponse &&
             IsHeadResponse(pair, meta))
         {
-            TryPurge(pair);
+            pair.PurgeItem();
+            return null;
+        }
+
+        if (TryOpen(pair, meta) is not { } entry)
+        {
             return null;
         }
 
         var vary = Vary.FromMeta(meta);
         if (vary.IsAny)
         {
-            return new(pair, mustConfirm: true, canConfirm: !Timestamp.FromPath(pair.Content).Etag.IsEmpty);
+            return new(entry, mustConfirm: true, canConfirm: !Timestamp.FromPath(pair.Content).Etag.IsEmpty);
         }
 
         // It varies, but the request it answered is not known: it was stored by a version that did not record
         // that, or by AddItem. A 304 would make it fresh for every request again, so it is replaced instead.
-        return new(pair, canConfirm: vary.IsEmpty);
+        return new(entry, canConfirm: vary.IsEmpty);
+    }
+
+    // An entry that can't be read is not used. The response to the request then replaces it.
+    static CacheEntry? TryOpen(FilePair pair, MetaData meta)
+    {
+        try
+        {
+            return new(pair, FileEx.OpenRead(pair.Content), meta);
+        }
+        catch (Exception exception)
+        {
+            HttpCache.LogError($"Could not open content. Path: {pair.Content}. Error: {exception.Message}");
+            return null;
+        }
     }
 
     static MetaData? TryReadMeta(FilePair pair)
@@ -135,7 +186,7 @@ class CacheStore
         }
     }
 
-    // The newest copy of each variant for the key, newest first. The older copies are purged.
+    // The newest copy of each variant for the key, newest first. The other copies are purged.
     List<(FilePair pair, string? variant)> GetVariants(CacheKey key)
     {
         var variants = new List<(FilePair pair, string? variant, DateTime stored)>();
@@ -147,10 +198,10 @@ class CacheStore
             .GroupBy(GetVariant);
         foreach (var group in groups)
         {
-            var copies = WithStoredTime(group);
-            var newest = copies.MaxBy(_ => _.stored);
-            PurgeCopiesStoredBefore(copies, newest.stored);
-            variants.Add((newest.pair, group.Key, newest.stored));
+            if (KeepNewest(group) is var (pair, stored))
+            {
+                variants.Add((pair, group.Key, stored));
+            }
         }
 
         return variants
@@ -182,68 +233,77 @@ class CacheStore
     }
 
     // Each stored response gets a file name from its Last-Modified and ETag, so storing a newer
-    // response for a key does not replace the older copy. Order the copies by when they were stored.
-    static List<(FilePair pair, DateTime stored)> WithStoredTime(IEnumerable<string> contentFiles) =>
-        contentFiles
-            .Select(FilePair.FromContentFile)
-            .Select(_ => (_, _.GetStoredTime()))
-            .ToList();
-
-    static void PurgeCopiesStoredBefore(List<(FilePair pair, DateTime stored)> copies, DateTime stored)
+    // response for a key does not replace the older copy. Keeps the copy that was stored last, and purges the rest.
+    // Copies can be stored so close together that they have the same time. Then the one just added is the newest.
+    static (FilePair pair, DateTime stored)? KeepNewest(IEnumerable<string> contentFiles, FilePair? added = null)
     {
-        foreach (var copy in copies)
+        (FilePair pair, DateTime stored)? newest = null;
+        foreach (var file in contentFiles.ToList())
         {
-            if (copy.stored < stored)
+            var pair = FilePair.FromContentFile(file);
+            var stored = pair.GetStoredTime();
+            // An older version could leave content without its metadata, which can't be used
+            if (FilePair.IsMissing(stored))
             {
-                TryPurge(copy.pair);
+                pair.PurgeItem();
+                continue;
             }
+
+            if (newest is var (previous, previousStored))
+            {
+                if (stored < previousStored ||
+                    (stored == previousStored && pair.Content != added?.Content))
+                {
+                    pair.PurgeItem();
+                    continue;
+                }
+
+                previous.PurgeItem();
+            }
+
+            newest = (pair, stored);
         }
+
+        return newest;
     }
 
     // An item from AddItem answers every request, so the variants stored before it must not be used instead
     public void PurgeVariants(CacheKey key, FilePair added)
     {
-        var stored = added.GetStoredTime();
-        foreach (var variant in WithStoredTime(Directory.EnumerateFiles(directory, $"{key.KeyHash}-*.bin")))
+        lock (GetLock(key.KeyHash))
         {
-            if (variant.stored <= stored)
+            var stored = added.GetStoredTime();
+            foreach (var file in Directory.EnumerateFiles(directory, $"{key.KeyHash}-*.bin"))
             {
-                TryPurge(variant.pair);
+                var variant = FilePair.FromContentFile(file);
+                if (variant.GetStoredTime() <= stored)
+                {
+                    variant.PurgeItem();
+                }
             }
         }
     }
 
     // The new response can be stored as another variant than the one it replaces, and then storing it leaves the old one
-    public static void PurgeReplaced(FilePair replaced, FilePair replacement)
+    void PurgeReplaced(FilePair replaced, FilePair replacement)
     {
-        if (replaced.Content != replacement.Content &&
-            File.Exists(replaced.Content))
+        if (GetVariant(replaced.Content) != GetVariant(replacement.Content))
         {
-            TryPurge(replaced);
+            lock (GetLock(replaced))
+            {
+                replaced.PurgeItem();
+            }
         }
     }
 
-    // A superseded copy that cannot be removed now is removed on a later lookup or store.
-    // Failing to remove it must not fail the request that found or stored the newer copy.
-    static void TryPurge(FilePair pair)
-    {
-        try
-        {
-            pair.PurgeItem();
-        }
-        catch (Exception exception)
-        {
-            HttpCache.LogError($"Could not purge superseded item. Path: {pair.Content}. Error: {exception.Message}");
-        }
-    }
-
-    public async Task<FilePair> AddItemAsync(
+    // The caller must dispose the entry
+    public async Task<CacheEntry> AddItemAsync(
         Cancel cancel,
         Func<Cancel, Task<Stream>> contentFunc,
         MetaData meta,
         Timestamp timestamp)
     {
-        var tempFile = FilePair.GetTemp();
+        var tempFile = FilePair.GetTemp(directory);
         try
         {
 #if NET8_0_OR_GREATER
@@ -261,7 +321,7 @@ class CacheStore
                 await httpStream.CopyToAsync(contentFileStream, cancel);
             }
 
-            return MoveToFinalLocation(timestamp, tempFile);
+            return MoveToFinalLocation(timestamp, tempFile, meta);
         }
         finally
         {
@@ -269,11 +329,12 @@ class CacheStore
         }
     }
 
-    public FilePair AddItem(Stream content,
+    // The caller must dispose the entry
+    public CacheEntry AddItem(Stream content,
         MetaData meta,
         Timestamp timestamp)
     {
-        var tempFile = FilePair.GetTemp();
+        var tempFile = FilePair.GetTemp(directory);
         try
         {
             using (var contentFileStream = FileEx.OpenWrite(tempFile.Content))
@@ -284,7 +345,7 @@ class CacheStore
                 content.CopyTo(contentFileStream);
             }
 
-            return MoveToFinalLocation(timestamp, tempFile);
+            return MoveToFinalLocation(timestamp, tempFile, meta);
         }
         finally
         {
@@ -292,7 +353,24 @@ class CacheStore
         }
     }
 
-    public Task<FilePair> StoreResponseAsync(
+    // Stores the response in place of the entry that the request was meant to confirm
+    public async Task<CacheEntry> ReplaceAsync(
+        CacheEntry existing, HttpResponseMessage response, CacheKey key, RequestHeaders? headers, Cancel cancel)
+    {
+        var entry = await StoreResponseAsync(response, key, headers, cancel);
+        PurgeReplaced(existing.File, entry.File);
+        return entry;
+    }
+
+    public CacheEntry Replace(
+        CacheEntry existing, HttpResponseMessage response, CacheKey key, RequestHeaders? headers, Cancel cancel)
+    {
+        var entry = StoreResponse(response, key, headers, cancel);
+        PurgeReplaced(existing.File, entry.File);
+        return entry;
+    }
+
+    public Task<CacheEntry> StoreResponseAsync(
         HttpResponseMessage response, CacheKey key, RequestHeaders? headers, Cancel cancel)
     {
         var timestamp = Timestamp.FromResponse(GetFileHash(response, key, headers), response);
@@ -301,7 +379,7 @@ class CacheStore
         return AddItemAsync(cancel, c => response.Content.ReadAsStreamAsync(c), meta, timestamp);
     }
 
-    public FilePair StoreResponse(
+    public CacheEntry StoreResponse(
         HttpResponseMessage response, CacheKey key, RequestHeaders? headers, Cancel cancel)
     {
         var timestamp = Timestamp.FromResponse(GetFileHash(response, key, headers), response);
@@ -311,23 +389,45 @@ class CacheStore
         return AddItem(stream, meta, timestamp);
     }
 
-    FilePair MoveToFinalLocation(Timestamp timestamp, FilePair tempFile)
+    CacheEntry MoveToFinalLocation(Timestamp timestamp, FilePair tempFile, MetaData meta)
     {
-        tempFile.SetExpiry(timestamp.Expiry);
-
         // Without its ETag the entry is revalidated using only If-Modified-Since
         if (FileEx.IsTooLong(Path.Combine(directory, timestamp.MetaFileName)))
         {
             timestamp = timestamp.WithoutEtag();
         }
 
+        // Opened before anything else can find it, and so purge it
+        var content = FileEx.OpenRead(tempFile.Content);
+        try
+        {
+            lock (GetLock(timestamp.UriHash))
+            {
+                var pair = MoveToFinalLocation(timestamp, tempFile);
+                pair.SetExpiry(timestamp.Expiry);
+                KeepNewest(Directory.EnumerateFiles(directory, $"{timestamp.UriHash}_*.bin"), pair);
+                return new(pair, content, meta);
+            }
+        }
+        catch
+        {
+            content.Dispose();
+            throw;
+        }
+    }
+
+    FilePair MoveToFinalLocation(Timestamp timestamp, FilePair tempFile)
+    {
         var contentFile = Path.Combine(directory, timestamp.ContentFileName);
         var metaFile = Path.Combine(directory, timestamp.MetaFileName);
 
         try
         {
-            File.Move(tempFile.Content, contentFile, true);
+            // Windows can delete a file that is being read, but not replace it
+            new FilePair(contentFile, metaFile).Delete();
+            // The content last, so that it is never found without its metadata
             File.Move(tempFile.Meta, metaFile, true);
+            File.Move(tempFile.Content, contentFile, true);
         }
         catch (Exception exception)
             when (exception is IOException or UnauthorizedAccessException)
@@ -336,37 +436,19 @@ class CacheStore
             var newName = Path.Combine(directory, Path.GetFileNameWithoutExtension(contentFile) + Guid.NewGuid());
 
             var newMeta = $"{newName}.json";
-            File.Move(tempFile.Meta, newMeta, true);
-            if (File.Exists(tempFile.Content))
-            {
-                var newContent = $"{newName}.bin";
-                File.Move(tempFile.Content, newContent, true);
-                return new(newContent, newMeta);
-            }
-
-            return new(contentFile, newMeta);
+            File.Move(File.Exists(tempFile.Meta) ? tempFile.Meta : metaFile, newMeta, true);
+            var newContent = $"{newName}.bin";
+            File.Move(tempFile.Content, newContent, true);
+            return new(newContent, newMeta);
         }
 
-        var pair = new FilePair(contentFile, metaFile);
-        var copies = WithStoredTime(Directory.EnumerateFiles(directory, $"{timestamp.UriHash}_*.bin"));
-        PurgeCopiesStoredBefore(copies, pair.GetStoredTime());
-        return pair;
-    }
-
-    public static HttpResponseMessage BuildResponseFromCache(FilePair file)
-    {
-        var response = new HttpResponseMessage
-        {
-            Content = new StreamContent(FileEx.OpenRead(file.Content))
-        };
-        MetaData.ApplyToResponse(file.Meta, response);
-        return response;
+        return new(contentFile, metaFile);
     }
 
     // A 304 freshens the stored response https://www.rfc-editor.org/rfc/rfc9111#name-freshening-stored-responses
     // The expiry is recomputed from the stored headers, updated with any the 304 carries. Only the expiry is
     // written: the meta file's write time records when the entry was stored, so the meta file is not rewritten.
-    public static void RefreshExpiry(FilePair file, HttpResponseMessage notModified)
+    public void RefreshExpiry(CacheEntry entry, HttpResponseMessage notModified)
     {
         try
         {
@@ -374,29 +456,22 @@ class CacheStore
             {
                 Content = new ByteArrayContent([])
             };
-            MetaData.ApplyToResponse(file.Meta, stored);
-            file.SetExpiry(GetRefreshedExpiry(stored, notModified));
-        }
-        catch (Exception exception)
-        {
-            LogRefreshFailure(file, exception);
-        }
-    }
-
-    public static async Task RefreshExpiryAsync(FilePair file, HttpResponseMessage notModified)
-    {
-        try
-        {
-            using var stored = new HttpResponseMessage
+            entry.Meta.ApplyToResponse(stored);
+            var expiry = GetRefreshedExpiry(stored, notModified);
+            lock (GetLock(entry.File))
             {
-                Content = new ByteArrayContent([])
-            };
-            await MetaData.ApplyToResponseAsync(file.Meta, stored);
-            file.SetExpiry(GetRefreshedExpiry(stored, notModified));
+                entry.File.SetExpiry(expiry);
+            }
+        }
+        catch (FileNotFoundException)
+        {
+            // Purged or replaced while the server was asked, so there is nothing to refresh
         }
         catch (Exception exception)
         {
-            LogRefreshFailure(file, exception);
+            // Failing to refresh the expiry must not fail the request that the 304 confirmed.
+            // The entry stays expired, so the next use revalidates again.
+            HttpCache.LogError($"Could not refresh expiry. Path: {entry.File.Content}. Error: {exception.Message}");
         }
     }
 
@@ -429,11 +504,6 @@ class CacheStore
             target.TryAddWithoutValidation(header.Key, header.Value);
         }
     }
-
-    // Failing to refresh the expiry must not fail the request that the 304 confirmed.
-    // The entry stays expired, so the next use revalidates again.
-    static void LogRefreshFailure(FilePair file, Exception exception) =>
-        HttpCache.LogError($"Could not refresh expiry. Path: {file.Content}. Error: {exception.Message}");
 
     public static bool ShouldReturnStaleIfError(bool staleIfError, Exception exception, Cancel cancel) =>
         (
@@ -469,21 +539,29 @@ class CacheStore
     {
         foreach (var file in Directory.EnumerateFiles(directory, "*.bin"))
         {
-            var pair = FilePair.FromContentFile(file);
-            pair.PurgeItem();
+            Purge(file);
         }
     }
 
     public void PurgeOld()
     {
         PurgeCutOff();
+        PurgeAbandoned();
 
         foreach (var file in Directory
             .EnumerateFiles(directory, "*_*_*.bin")
             .OrderByDescending(File.GetLastAccessTime)
             .Skip(maxEntries))
         {
-            var pair = FilePair.FromContentFile(file);
+            Purge(file);
+        }
+    }
+
+    void Purge(string file)
+    {
+        var pair = FilePair.FromContentFile(file);
+        lock (GetLock(pair))
+        {
             pair.PurgeItem();
         }
     }
@@ -495,10 +573,28 @@ class CacheStore
             .EnumerateFiles(directory, "*.bin")
             .Where(Timestamp.IsCutOff))
         {
-            var pair = FilePair.FromContentFile(file);
-            if (pair.Exists())
+            if (FilePair.FromContentFile(file).Exists())
             {
-                TryPurge(pair);
+                Purge(file);
+            }
+        }
+    }
+
+    // Left when the process ended while it stored a response. The age makes sure that they are not in use.
+    void PurgeAbandoned()
+    {
+        var limit = DateTime.UtcNow.AddDays(-1);
+        foreach (var file in Directory
+            .EnumerateFiles(directory, $"*{FilePair.TempExtension}")
+            .Where(_ => File.GetLastWriteTimeUtc(_) < limit))
+        {
+            try
+            {
+                File.Delete(file);
+            }
+            catch (Exception exception)
+            {
+                HttpCache.LogError($"Could not delete temporary file. Path: {file}. Error: {exception.Message}");
             }
         }
     }

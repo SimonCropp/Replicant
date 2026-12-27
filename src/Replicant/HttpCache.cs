@@ -94,7 +94,7 @@ public partial class HttpCache :
         var session = new CacheSession(store, staleIfError, cache404, maxRetries, minFreshness, alwaysRevalidate);
         using var attempts = new RequestAttempts(uri, modifyRequest, GetClient);
         var key = await CacheKey.FromRequestAsync(attempts.Request, uri, cancel);
-        var (revalidated, stored, resultFile, response) = await session.ProcessAsync(
+        var (revalidated, stored, entry, response) = await session.ProcessAsync(
             key,
             () => attempts.Headers,
             timestamp =>
@@ -106,7 +106,7 @@ public partial class HttpCache :
 
         return response != null
             ? new(response)
-            : new(resultFile!.Value, revalidated, stored);
+            : new(entry!, revalidated, stored);
     }
 
     internal Result Download(
@@ -125,7 +125,7 @@ public partial class HttpCache :
         var session = new CacheSession(store, staleIfError, cache404, maxRetries, minFreshness, alwaysRevalidate);
         using var attempts = new RequestAttempts(uri, modifyRequest, GetClient);
         var key = CacheKey.FromRequest(attempts.Request, uri, cancel);
-        var (revalidated, stored, resultFile, response) = session.Process(
+        var (revalidated, stored, entry, response) = session.Process(
             key,
             () => attempts.Headers,
             timestamp =>
@@ -137,7 +137,7 @@ public partial class HttpCache :
 
         return response != null
             ? new(response)
-            : new(resultFile!.Value, revalidated, stored);
+            : new(entry!, revalidated, stored);
     }
 
     HttpClient GetClient() =>
@@ -185,24 +185,22 @@ public partial class HttpCache :
         }
 
         var meta = MetaData.FromEnumerables(uri.AbsoluteUri, responseHeaders, contentHeaders, trailingHeaders);
-        var file = await store.AddItemAsync(cancel, _ => Task.FromResult(stream), meta, timestamp);
-        store.PurgeVariants(key, file);
+        using var entry = await store.AddItemAsync(cancel, _ => Task.FromResult(stream), meta, timestamp);
+        store.PurgeVariants(key, entry.File);
     }
 
     // The item is stored without request headers, so it answers every request for the uri
-    async Task<Result> AddItemAsync(HttpResponseMessage response, Uri uri, Cancel cancel)
+    async Task AddItemAsync(HttpResponseMessage response, Uri uri, Cancel cancel)
     {
         var key = CacheKey.ForGet(uri);
-        var file = await store.StoreResponseAsync(response, key, headers: null, cancel);
-        store.PurgeVariants(key, file);
-        return new(file, true, true);
+        using var entry = await store.StoreResponseAsync(response, key, headers: null, cancel);
+        store.PurgeVariants(key, entry.File);
     }
 
-    Result AddItem(HttpResponseMessage response, Uri uri, Cancel cancel)
+    void AddItem(HttpResponseMessage response, Uri uri, Cancel cancel)
     {
         var key = CacheKey.ForGet(uri);
-        var file = store.StoreResponse(response, key, headers: null, cancel);
-        store.PurgeVariants(key, file);
-        return new(file, true, true);
+        using var entry = store.StoreResponse(response, key, headers: null, cancel);
+        store.PurgeVariants(key, entry.File);
     }
 }

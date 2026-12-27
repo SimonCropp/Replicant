@@ -20,6 +20,11 @@ readonly struct FilePair(string content, string meta)
     public DateTime GetStoredTime() =>
         File.GetLastWriteTimeUtc(Meta);
 
+    // What the file system gives as the time of a file that does not exist
+    public static bool IsMissing(DateTime storedTime) =>
+        storedTime == FileEx.OldMinFileDate;
+
+    // The content first, since that is what a lookup finds
     public void Delete()
     {
         File.Delete(Content);
@@ -49,53 +54,28 @@ readonly struct FilePair(string content, string meta)
         return expiryDate;
     }
 
+    // Failing to remove an item must not fail the request that found or stored another. A copy that is left
+    // behind is removed by a later lookup or store.
     public void PurgeItem()
     {
-        var tempContent = FileEx.GetTempFileName();
-        var tempMeta = FileEx.GetTempFileName();
-        var metaPath = Path.ChangeExtension(Content, "json");
         try
         {
-            File.Move(Content, tempContent);
-            File.Move(metaPath, tempMeta);
+            Delete();
         }
-        catch (Exception)
+        catch (Exception exception)
         {
-            try
-            {
-                TryMoveTempFilesBack(Content, tempContent, tempMeta, metaPath);
-
-               HttpCache.LogError($"Could not purge item due to locked file. Cached item remains. Path: {Content}");
-            }
-            catch (Exception e)
-            {
-                throw new($"Could not purge item due to locked file. Cached item is in a corrupted state. Path: {Content}", e);
-            }
-        }
-        finally
-        {
-            File.Delete(tempContent);
-            File.Delete(tempMeta);
+            HttpCache.LogError($"Could not purge item. Path: {Content}. Error: {exception.Message}");
         }
     }
 
-    static void TryMoveTempFilesBack(string contentPath, string tempContent, string tempMeta, string metaPath)
-    {
-        if (File.Exists(tempContent))
-        {
-            File.Move(tempContent, contentPath, true);
-        }
+    public const string TempExtension = ".tmp";
 
-        if (File.Exists(tempMeta))
-        {
-            File.Move(tempMeta, metaPath, true);
-        }
-    }
-
-    public static FilePair GetTemp()
+    // In the cache directory, so that giving the files their final name never copies them to another drive, and
+    // since Windows is slow when many threads move files between directories.
+    // Nothing looks for the extension, so an entry is not found until it is complete.
+    public static FilePair GetTemp(string directory)
     {
-        var tempContent = FileEx.GetTempFileName();
-        var tempMeta = FileEx.GetTempFileName();
-        return new(tempContent, tempMeta);
+        var name = Path.Combine(directory, Path.GetRandomFileName());
+        return new($"{name}.content{TempExtension}", $"{name}.meta{TempExtension}");
     }
 }

@@ -25,50 +25,26 @@
             .Select(_ => new KeyValuePair<string, List<string>>(_.Key, _.Value.ToList()))
             .ToList();
 
-    // Every lookup reads the metadata. Sharing delete lets the entry be purged at the same time.
-    static FileStream OpenShared(string path) =>
-        new(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
-
+    // Every lookup reads the metadata. Sharing delete lets another process purge the entry at the same time.
     public static MetaData ReadMeta(string path)
     {
-        using var stream = OpenShared(path);
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
         return JsonSerializer.Deserialize<MetaData>(stream)!;
     }
 
-    public static async ValueTask<MetaData> ReadMetaAsync(string path)
+    public void ApplyToResponse(HttpResponseMessage response)
     {
-        using var stream = OpenShared(path);
-        var data = await JsonSerializer.DeserializeAsync<MetaData>(stream);
-        return data!;
-    }
-
-    public static void ApplyToResponse(string path, HttpResponseMessage response)
-    {
-        var meta = ReadMeta(path);
-
-        ApplyHeaders(response, meta);
-    }
-
-    public static async Task ApplyToResponseAsync(string path, HttpResponseMessage response)
-    {
-        var meta = await ReadMetaAsync(path);
-
-        ApplyHeaders(response, meta);
-    }
-
-    static void ApplyHeaders(HttpResponseMessage response, MetaData meta)
-    {
-        if (meta.StatusCode.HasValue)
+        if (StatusCode.HasValue)
         {
-            response.StatusCode = (HttpStatusCode) meta.StatusCode.Value;
+            response.StatusCode = (HttpStatusCode) StatusCode.Value;
         }
 
-        response.Headers.AddRange(meta.ResponseHeaders);
-        response.Content.Headers.AddRange(meta.ContentHeaders);
+        response.Headers.AddRange(ResponseHeaders);
+        response.Content.Headers.AddRange(ContentHeaders);
 #if NET8_0_OR_GREATER
-        if (meta.TrailingHeaders != null)
+        if (TrailingHeaders != null)
         {
-            response.TrailingHeaders.AddRange(meta.TrailingHeaders);
+            response.TrailingHeaders.AddRange(TrailingHeaders);
         }
 #endif
     }

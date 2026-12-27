@@ -1,7 +1,11 @@
 // The stored response selected for a request
-readonly struct CacheMatch(FilePair file, bool mustConfirm = false, bool canConfirm = true)
+readonly struct CacheMatch(CacheEntry entry, bool mustConfirm = false, bool canConfirm = true)
 {
-    public FilePair File { get; } = file;
+    public CacheEntry Entry { get; } = entry;
+
+    // Both are read from the files, so they are read now, while the files are known to be those of the entry
+    public Timestamp Timestamp { get; } = Timestamp.FromPath(entry.File.Content);
+    public DateTime Stored { get; } = entry.File.GetStoredTime();
 
     // True for "Vary: *", which must not be used until the server confirms it, neither because it is
     // fresh nor because of an error

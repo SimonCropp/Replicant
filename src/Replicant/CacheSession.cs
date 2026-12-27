@@ -1,7 +1,8 @@
 class CacheSession(CacheStore store, bool staleIfError, bool cache404 = false, int maxRetries = 0, TimeSpan? minFreshness = null, bool alwaysRevalidate = false, bool throwOnError = true)
 {
-    // getHeaders returns the headers of the last request sent, or of the request about to be sent
-    public async Task<(bool revalidated, bool stored, FilePair? file, HttpResponseMessage? response)> ProcessAsync(
+    // getHeaders returns the headers of the last request sent, or of the request about to be sent.
+    // The caller must dispose the entry.
+    public async Task<(bool revalidated, bool stored, CacheEntry? entry, HttpResponseMessage? response)> ProcessAsync(
         CacheKey key,
         Func<RequestHeaders> getHeaders,
         Func<Timestamp?, Task<HttpResponseMessage>> sendAsync,
@@ -17,10 +18,24 @@ class CacheSession(CacheStore store, bool staleIfError, bool cache404 = false, i
             return await StoreNewResponseAsync(response, key, getHeaders, cancel);
         }
 
-        return await RevalidateAsync(match.Value, key, getHeaders, sendAsync, cancel);
+        var existing = match.Value.Entry;
+        CacheEntry? returned = null;
+        try
+        {
+            var result = await RevalidateAsync(match.Value, key, getHeaders, sendAsync, cancel);
+            returned = result.entry;
+            return result;
+        }
+        finally
+        {
+            if (returned != existing)
+            {
+                existing.Dispose();
+            }
+        }
     }
 
-    public (bool revalidated, bool stored, FilePair? file, HttpResponseMessage? response) Process(
+    public (bool revalidated, bool stored, CacheEntry? entry, HttpResponseMessage? response) Process(
         CacheKey key,
         Func<RequestHeaders> getHeaders,
         Func<Timestamp?, HttpResponseMessage> send,
@@ -36,10 +51,24 @@ class CacheSession(CacheStore store, bool staleIfError, bool cache404 = false, i
             return StoreNewResponse(response, key, getHeaders, cancel);
         }
 
-        return Revalidate(match.Value, key, getHeaders, send, cancel);
+        var existing = match.Value.Entry;
+        CacheEntry? returned = null;
+        try
+        {
+            var result = Revalidate(match.Value, key, getHeaders, send, cancel);
+            returned = result.entry;
+            return result;
+        }
+        finally
+        {
+            if (returned != existing)
+            {
+                existing.Dispose();
+            }
+        }
     }
 
-    async Task<(bool revalidated, bool stored, FilePair? file, HttpResponseMessage? response)> RevalidateAsync(
+    async Task<(bool revalidated, bool stored, CacheEntry? entry, HttpResponseMessage? response)> RevalidateAsync(
         CacheMatch match,
         CacheKey key,
         Func<RequestHeaders> getHeaders,
@@ -47,16 +76,15 @@ class CacheSession(CacheStore store, bool staleIfError, bool cache404 = false, i
         Cancel cancel)
     {
         var now = DateTimeOffset.UtcNow;
-        var existingFile = match.File;
-        var timestamp = Timestamp.FromPath(existingFile.Content);
+        var existing = match.Entry;
 
-        if (IsFresh(match, timestamp, now))
+        if (IsFresh(match, now))
         {
-            return (false, false, existingFile, null);
+            return (false, false, existing, null);
         }
 
         var useStale = staleIfError && !match.MustConfirm;
-        Timestamp? condition = match.CanConfirm ? timestamp : null;
+        Timestamp? condition = match.CanConfirm ? match.Timestamp : null;
         HttpResponseMessage response;
         try
         {
@@ -68,7 +96,7 @@ class CacheSession(CacheStore store, bool staleIfError, bool cache404 = false, i
         {
             if (CacheStore.ShouldReturnStaleIfError(useStale, exception, cancel))
             {
-                return (true, false, existingFile, null);
+                return (true, false, existing, null);
             }
 
             throw;
@@ -79,13 +107,13 @@ class CacheSession(CacheStore store, bool staleIfError, bool cache404 = false, i
             return await StoreNewResponseAsync(response, key, getHeaders, cancel);
         }
 
-        var (stored, resultFile) = await HandleCacheStatusAsync(response, existingFile, key, getHeaders, useStale, cancel);
-        return resultFile == null
+        var (stored, entry) = await HandleCacheStatusAsync(response, existing, key, getHeaders, useStale, cancel);
+        return entry == null
             ? (true, stored, null, response)
-            : (true, stored, resultFile, null);
+            : (true, stored, entry, null);
     }
 
-    (bool revalidated, bool stored, FilePair? file, HttpResponseMessage? response) Revalidate(
+    (bool revalidated, bool stored, CacheEntry? entry, HttpResponseMessage? response) Revalidate(
         CacheMatch match,
         CacheKey key,
         Func<RequestHeaders> getHeaders,
@@ -93,16 +121,15 @@ class CacheSession(CacheStore store, bool staleIfError, bool cache404 = false, i
         Cancel cancel)
     {
         var now = DateTimeOffset.UtcNow;
-        var existingFile = match.File;
-        var timestamp = Timestamp.FromPath(existingFile.Content);
+        var existing = match.Entry;
 
-        if (IsFresh(match, timestamp, now))
+        if (IsFresh(match, now))
         {
-            return (false, false, existingFile, null);
+            return (false, false, existing, null);
         }
 
         var useStale = staleIfError && !match.MustConfirm;
-        Timestamp? condition = match.CanConfirm ? timestamp : null;
+        Timestamp? condition = match.CanConfirm ? match.Timestamp : null;
         HttpResponseMessage response;
         try
         {
@@ -114,7 +141,7 @@ class CacheSession(CacheStore store, bool staleIfError, bool cache404 = false, i
         {
             if (CacheStore.ShouldReturnStaleIfError(useStale, exception, cancel))
             {
-                return (true, false, existingFile, null);
+                return (true, false, existing, null);
             }
 
             throw;
@@ -125,27 +152,27 @@ class CacheSession(CacheStore store, bool staleIfError, bool cache404 = false, i
             return StoreNewResponse(response, key, getHeaders, cancel);
         }
 
-        var (stored, resultFile) = HandleCacheStatus(response, existingFile, key, getHeaders, useStale, cancel);
-        return resultFile == null
+        var (stored, entry) = HandleCacheStatus(response, existing, key, getHeaders, useStale, cancel);
+        return entry == null
             ? (true, stored, null, response)
-            : (true, stored, resultFile, null);
+            : (true, stored, entry, null);
     }
 
     // No expiry (null) means no freshness information, so revalidate
-    bool IsFresh(CacheMatch match, Timestamp timestamp, DateTimeOffset now)
+    bool IsFresh(CacheMatch match, DateTimeOffset now)
     {
         if (alwaysRevalidate || match.MustConfirm)
         {
             return false;
         }
 
-        if (timestamp.Expiry > now)
+        if (match.Timestamp.Expiry > now)
         {
             return true;
         }
 
         return minFreshness != null &&
-               match.File.GetStoredTime() + minFreshness > now;
+               match.Stored + minFreshness > now;
     }
 
     // Without conditional headers from the cache, a 304 answers conditional headers that the caller added.
@@ -154,8 +181,8 @@ class CacheSession(CacheStore store, bool staleIfError, bool cache404 = false, i
         !match.CanConfirm &&
         response.IsNotModified();
 
-    async Task<(bool stored, FilePair? file)> HandleCacheStatusAsync(
-        HttpResponseMessage response, FilePair existingFile, CacheKey key, Func<RequestHeaders> getHeaders, bool useStale, Cancel cancel)
+    async Task<(bool stored, CacheEntry? entry)> HandleCacheStatusAsync(
+        HttpResponseMessage response, CacheEntry existing, CacheKey key, Func<RequestHeaders> getHeaders, bool useStale, Cancel cancel)
     {
         var status = response.GetCacheStatus(useStale, cache404, throwOnError);
         switch (status)
@@ -164,23 +191,21 @@ class CacheSession(CacheStore store, bool staleIfError, bool cache404 = false, i
             {
                 using (response)
                 {
-                    await CacheStore.RefreshExpiryAsync(existingFile, response);
-                    return (false, existingFile);
+                    store.RefreshExpiry(existing, response);
+                    return (false, existing);
                 }
             }
             case CacheStatus.UseStaleDueToError:
             {
                 response.Dispose();
-                return (false, existingFile);
+                return (false, existing);
             }
             case CacheStatus.Stored:
             case CacheStatus.Revalidate:
             {
                 using (response)
                 {
-                    var file = await store.StoreResponseAsync(response, key, getHeaders(), cancel);
-                    CacheStore.PurgeReplaced(existingFile, file);
-                    return (true, file);
+                    return (true, await store.ReplaceAsync(existing, response, key, getHeaders(), cancel));
                 }
             }
             case CacheStatus.NoStore:
@@ -196,8 +221,8 @@ class CacheSession(CacheStore store, bool staleIfError, bool cache404 = false, i
         }
     }
 
-    (bool stored, FilePair? file) HandleCacheStatus(
-        HttpResponseMessage response, FilePair existingFile, CacheKey key, Func<RequestHeaders> getHeaders, bool useStale, Cancel cancel)
+    (bool stored, CacheEntry? entry) HandleCacheStatus(
+        HttpResponseMessage response, CacheEntry existing, CacheKey key, Func<RequestHeaders> getHeaders, bool useStale, Cancel cancel)
     {
         var status = response.GetCacheStatus(useStale, cache404, throwOnError);
         switch (status)
@@ -206,23 +231,21 @@ class CacheSession(CacheStore store, bool staleIfError, bool cache404 = false, i
             {
                 using (response)
                 {
-                    CacheStore.RefreshExpiry(existingFile, response);
-                    return (false, existingFile);
+                    store.RefreshExpiry(existing, response);
+                    return (false, existing);
                 }
             }
             case CacheStatus.UseStaleDueToError:
             {
                 response.Dispose();
-                return (false, existingFile);
+                return (false, existing);
             }
             case CacheStatus.Stored:
             case CacheStatus.Revalidate:
             {
                 using (response)
                 {
-                    var file = store.StoreResponse(response, key, getHeaders(), cancel);
-                    CacheStore.PurgeReplaced(existingFile, file);
-                    return (true, file);
+                    return (true, store.Replace(existing, response, key, getHeaders(), cancel));
                 }
             }
             case CacheStatus.NoStore:
@@ -238,7 +261,7 @@ class CacheSession(CacheStore store, bool staleIfError, bool cache404 = false, i
         }
     }
 
-    async Task<(bool revalidated, bool stored, FilePair? file, HttpResponseMessage? response)> StoreNewResponseAsync(
+    async Task<(bool revalidated, bool stored, CacheEntry? entry, HttpResponseMessage? response)> StoreNewResponseAsync(
         HttpResponseMessage response, CacheKey key, Func<RequestHeaders> getHeaders, Cancel cancel)
     {
         if (!response.IsSuccessStatusCode &&
@@ -263,7 +286,7 @@ class CacheSession(CacheStore store, bool staleIfError, bool cache404 = false, i
         }
     }
 
-    (bool revalidated, bool stored, FilePair? file, HttpResponseMessage? response) StoreNewResponse(
+    (bool revalidated, bool stored, CacheEntry? entry, HttpResponseMessage? response) StoreNewResponse(
         HttpResponseMessage response, CacheKey key, Func<RequestHeaders> getHeaders, Cancel cancel)
     {
         if (!response.IsSuccessStatusCode &&

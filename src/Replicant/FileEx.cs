@@ -24,8 +24,10 @@
     public static Encoding Default(this Encoding? encoding) =>
         encoding ?? Encoding.UTF8;
 
+    // Shares everything, so that a stored response that is being read can still be removed. Sharing write is
+    // for .NET Framework, which opens a file for writing to set its last write time.
     public static Stream OpenRead(string path) =>
-        new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, true);
+        new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 4096, true);
 
     public static string GetTempFileName(string? extension = null)
     {

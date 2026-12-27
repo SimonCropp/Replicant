@@ -90,7 +90,7 @@ public class ReplicantHandler : DelegatingHandler
         var key = await CacheKey.FromRequestAsync(request, request.RequestUri!, cancel);
         // Read now, since the conditional headers and the inner handlers change the request
         var headers = new RequestHeaders(request);
-        var (_, _, resultFile, response) = await session.ProcessAsync(
+        var (_, _, entry, response) = await session.ProcessAsync(
             key,
             () => headers,
             possibleTimestamp =>
@@ -104,7 +104,7 @@ public class ReplicantHandler : DelegatingHandler
             },
             cancel);
 
-        return response ?? CacheStore.BuildResponseFromCache(resultFile!.Value);
+        return response ?? entry!.ToResponse();
     }
 
 #if NET8_0_OR_GREATER
@@ -126,7 +126,7 @@ public class ReplicantHandler : DelegatingHandler
         var key = CacheKey.FromRequest(request, request.RequestUri!, cancel);
         // Read now, since the conditional headers and the inner handlers change the request
         var headers = new RequestHeaders(request);
-        var (_, _, resultFile, response) = session.Process(
+        var (_, _, entry, response) = session.Process(
             key,
             () => headers,
             timestamp =>
@@ -140,7 +140,7 @@ public class ReplicantHandler : DelegatingHandler
             },
             cancel);
 
-        return response ?? CacheStore.BuildResponseFromCache(resultFile!.Value);
+        return response ?? entry!.ToResponse();
     }
 
 #endif
