@@ -24,7 +24,7 @@ public class CacheStoreTests
 
     // Caches written before superseded copies were purged can hold many copies of one URI
     [Test]
-    public async Task FindContentFileForUri_ReturnsNewestAndPurgesOlderCopies()
+    public async Task FindMatch_ReturnsNewestAndPurgesOlderCopies()
     {
         var path = CachePath();
         var store = new CacheStore(path, 100);
@@ -45,10 +45,12 @@ public class CacheStoreTests
                 File.SetLastWriteTimeUtc(newest.Content, now.AddHours(index - 2));
             }
 
-            var found = store.FindContentFileForUri(uri);
+            var found = store.FindMatch(
+                CacheKey.ForGet(uri),
+                () => throw new("The headers are only needed when a response varies on them"));
 
             await Assert.That(found).IsNotNull();
-            await Assert.That(found!.Value.Content).IsEqualTo(newest.Content);
+            await Assert.That(found!.Value.File.Content).IsEqualTo(newest.Content);
             await Assert.That(Directory.GetFiles(path).Order())
                 .IsEquivalentTo(new[] { newest.Content, newest.Meta }.Order(), CollectionOrdering.Matching);
         }

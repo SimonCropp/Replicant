@@ -127,6 +127,39 @@ var response = await client.GetAsync("https://example.com");
 `HttpCache` still throws `HttpRequestException` for non-success responses.
 
 
+#### QUERY requests
+
+`ReplicantHandler` caches responses to [QUERY](https://www.rfc-editor.org/rfc/rfc10008) requests, in addition to `GET` and `HEAD`. All options (`staleIfError`, `cache404`, `maxRetries`, `minFreshness`, and `alwaysRevalidate`) apply to them.
+
+<!-- snippet: QueryUsage -->
+<a id='snippet-QueryUsage'></a>
+```cs
+var handler = new ReplicantHandler(cacheDirectory)
+{
+    InnerHandler = new HttpClientHandler()
+};
+using var client = new HttpClient(handler);
+using var request = new HttpRequestMessage(
+    new("QUERY"),
+    "https://example.com/contacts")
+{
+    Content = new StringContent(
+        "select surname, givenname limit 10",
+        Encoding.UTF8,
+        "application/sql")
+};
+using var response = await client.SendAsync(request);
+```
+<sup><a href='/src/Tests/QueryTests.cs#L23-L41' title='Snippet source file'>snippet source</a> | <a href='#snippet-QueryUsage' title='Start of snippet'>anchor</a></sup>
+<!-- endSnippet -->
+
+ * A cached response is used only when the URI, the content, and the `Content-Type`, `Content-Encoding`, and `Content-Language` headers are all the same. Content is compared byte for byte, so the same JSON with different whitespace is a different query.
+ * Each distinct query is a separate entry, and counts toward `maxEntries`.
+ * The request content is buffered in memory before it is sent, since it is part of the cache key.
+ * A `GET` with content is also cached per content.
+ * `HttpCache` has no methods for `QUERY`, but the request can be made one: see [Customizing HttpRequestMessage](#customizing-httprequestmessage).
+
+
 ### DelegatingHandler with HttpClientFactory
 
 ReplicantHandler integrates with [HttpClientFactory](https://docs.microsoft.com/en-us/dotnet/architecture/microservices/implement-resilient-applications/use-httpclientfactory-to-implement-resilient-http-requests) using `AddHttpMessageHandler`:
@@ -275,7 +308,7 @@ response.EnsureSuccessStatusCode();
 
  * `staleIfError: true` pairs naturally with the circuit breaker — when the breaker is open and `BrokenCircuitException` bubbles up, Replicant can serve the last successful response rather than failing outright.
  * `ReplicantHandler` has its own `maxRetries` parameter. Leave it at the default of `0` when retries are delegated to the resilience pipeline, to avoid double-retry.
- * Only `GET` and `HEAD` go through the cache path; other verbs bypass `ReplicantHandler` and hit the resilience pipeline directly.
+ * Only `GET`, `HEAD`, and `QUERY` go through the cache path; other verbs bypass `ReplicantHandler` and hit the resilience pipeline directly.
 
 
 ### HybridCache support
@@ -477,9 +510,29 @@ using var handler = new ReplicantHandler(
 <!-- endSnippet -->
 
 
+### Vary
+
+A server can send different responses for the same URI, for example JSON or HTML depending on the `Accept` header of the request. It then names that header in the [Vary](https://www.rfc-editor.org/rfc/rfc9111#section-4.1) header of the response. `HttpCache` and `ReplicantHandler` cache such responses separately, and use one only when every header it names has the same value in both requests. A missing header only matches a missing header.
+
+ * Values are compared as they are written, so `en, de` and `de, en` are different.
+ * Request header values are not written to disk, since they can be secrets. Only a hash of them is, as part of the cache filename.
+ * Each distinct set of values is a separate entry, and counts toward `maxEntries`. A server that varies on `Cookie` or `User-Agent` can cause many entries for one URI.
+ * A response with `Vary: *` is revalidated on every use, whatever `minFreshness` is, and `staleIfError` does not apply to it. It is not cached if it has no `ETag`.
+ * If a server only sends `Vary` for some requests, a response without it is used when no other response matches.
+ * An item that is [added manually](#manually-add-an-item-to-the-cache) is used for every `GET` of its URI, whatever the headers, and replaces all the responses cached for it.
+ * Only headers that are known before the request is sent are compared. `HttpCache` includes the `DefaultRequestHeaders` of the `HttpClient`. Headers added later are not seen, such as cookies from a `CookieContainer`, credentials and `Accept-Encoding` added by `HttpClientHandler`, and headers added by handlers inside `ReplicantHandler`.
+ * With a `clientFunc`, `HttpCache` calls it when a cached response for the URI varies, even if that response is then used, since the default headers are needed.
+
+Entries cached by versions that ignored `Vary` do not record which request they were for. They are used for every request until they expire, and are then downloaded again.
+
+
 ### Customizing HttpRequestMessage
 
 The HttpRequestMessage used can be customized using a callback.
+
+ * The HTTP method and the content are part of the cache key, so requests that differ in either are cached separately. So are the `Content-Type`, `Content-Encoding`, and `Content-Language` of any content. Other request headers only matter when the response names them in [Vary](#vary).
+ * The callback runs on every call, including when the response comes from the cache, and again for each retry.
+ * The request and its content are disposed after use, so the callback must create new content each time it runs.
 
 <!-- snippet: ModifyRequest -->
 <a id='snippet-ModifyRequest'></a>
@@ -554,15 +607,15 @@ graph TD
 ```mermaid
 graph TD
     Request[Incoming HTTP Request]
-    IsGetOrHead{GET or HEAD?}
+    IsCacheableMethod{GET, HEAD<br/>or QUERY?}
     Passthrough[Pass through to server]
-    CacheExists{Cached file<br/>exists for URI?}
+    CacheExists{Cached file exists<br/>for method, URI, content,<br/>and headers in Vary?}
     SendNew[Send request to server]
     IsSuccess{Response 2xx?}
     Is404{HTTP 404?}
     IsCache404{cache404<br/>enabled?}
     ThrowException["Throw exception (HttpCache)<br/>Return response (ReplicantHandler)"]
-    IsNoStoreNew{Cache-Control:<br/>no-store?}
+    IsNoStoreNew{"Cache-Control: no-store,<br/>or Vary: *<br/>without ETag?"}
     ReturnDirect[Return response directly<br/>nothing cached]
     Store[Store response to disk]
     ReturnCached[Return content from cache]
@@ -570,22 +623,22 @@ graph TD
     CacheHit[Cache hit<br/>return cached content]
     SendConditional["Send conditional request<br/>If-Modified-Since: {last-modified}<br/>If-None-Match: {etag}"]
     IsNetworkError{Network error?}
-    IsStaleIfError{staleIfError<br/>enabled?}
+    IsStaleIfError{"staleIfError enabled,<br/>and not Vary: *?"}
     ReturnStale[Return stale<br/>cached content]
-    IsNoStore{Cache-Control:<br/>no-store?}
+    IsNoStore{"Cache-Control: no-store,<br/>or Vary: *<br/>without ETag?"}
     IsNoCache{Cache-Control:<br/>no-cache?}
     StoreRevalidate[Store response<br/>always revalidate next time]
     IsNotModified{HTTP 304<br/>Not Modified?}
     RefreshExpiry[Refresh expiry from<br/>stored and 304 headers]
-    IsAlwaysRevalidate{alwaysRevalidate<br/>enabled?}
+    IsAlwaysRevalidate{"alwaysRevalidate enabled,<br/>or Vary: *?"}
     IsSuccessRevalidate{HTTP 2xx?}
     Is404Revalidate{HTTP 404?}
     IsCache404Revalidate{cache404<br/>enabled?}
-    IsStaleIfErrorRevalidate{staleIfError<br/>enabled?}
+    IsStaleIfErrorRevalidate{"staleIfError enabled,<br/>and not Vary: *?"}
 
-    Request --> IsGetOrHead
-    IsGetOrHead -->|No| Passthrough
-    IsGetOrHead -->|Yes| CacheExists
+    Request --> IsCacheableMethod
+    IsCacheableMethod -->|No| Passthrough
+    IsCacheableMethod -->|Yes| CacheExists
     CacheExists -->|No| SendNew
     SendNew --> IsSuccess
     IsSuccess -->|No| Is404
@@ -640,7 +693,7 @@ When storing a response, the cache expiry is derived from response headers in th
 
 The expiry is persisted as the cached file's **last-write-time** in the filesystem. "No expiry information" and "already expired" are stored as distinct dates, and both revalidate.
 
-When a response for a URI is stored, any previously cached entries for that URI are removed, so revalidation always uses the latest `ETag` and `Last-Modified`.
+Responses for the same URI are cached separately for each HTTP method, for each distinct request content, and for each distinct set of values of the request headers that the response names in [Vary](#vary). When a response is stored, any previously cached entries for the same request are removed, so revalidation always uses the latest `ETag` and `Last-Modified`.
 
 ### Conditional request headers
 
@@ -649,7 +702,9 @@ When a cached entry has expired, a conditional request is sent with:
  * `If-Modified-Since` — from the `Last-Modified` value stored in the cache filename
  * `If-None-Match` — from the `ETag` value stored in the cache filename (if present). An `ETag` that makes the filename too long for the file system is not stored, so only `If-Modified-Since` is sent
 
-If the server responds `304 Not Modified`, the cached content is reused without re-downloading. The 304 [freshens](https://httpwg.org/specs/rfc9111.html#freshening.responses) the cached entry: its expiry is recomputed, using the order above, from the stored response headers updated with any the 304 carries. So a 304 with `max-age`, or a stored response with `max-age`, makes the entry fresh again, while a stored `Expires` in the past leaves it expired.
+If the server responds `304 Not Modified`, the cached content is reused without re-downloading. The 304 [freshens](https://httpwg.org/specs/rfc9111.html#freshening.responses) the cached entry: its expiry is recomputed, using the order above, from the stored response headers updated with any the 304 carries. So a 304 with `max-age`, or a stored response with `max-age`, makes the entry fresh again, while a stored `Expires` in the past leaves it expired. So does a 304 whose `Vary` names a header that the stored `Vary` does not.
+
+These headers are not sent when a 304 could not show that the cached entry is right for the request. That is when the entry has a `Vary` header but does not record which request it was for, or has `Vary: *` but no `ETag`. The response is then downloaded again.
 
 
 ## Icon

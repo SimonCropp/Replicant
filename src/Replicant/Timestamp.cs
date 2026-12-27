@@ -25,14 +25,13 @@
         request.AddIfNoneMatch(Etag);
     }
 
-    public static Timestamp FromResponse(Uri uri, HttpResponseMessage response)
+    public static Timestamp FromResponse(string uriHash, HttpResponseMessage response)
     {
         var now = DateTime.UtcNow;
-        var hash = Hash.Compute(uri.AbsoluteUri);
         var etag = Etag.FromResponse(response);
         var expiry = response.GetExpiry(now);
         var modified = response.GetLastModified(now);
-        return new(expiry, modified, etag, hash);
+        return new(expiry, modified, etag, uriHash);
     }
 
     public Timestamp WithoutEtag() =>

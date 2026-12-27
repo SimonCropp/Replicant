@@ -41,6 +41,13 @@
         return cacheControl is {NoStore: true};
     }
 
+    // A stored response with "Vary: *" can only be used once the server confirms it. That takes an ETag,
+    // since another response for the same URI can have the same Last-Modified.
+    public static bool IsNotStorable(this HttpResponseMessage response) =>
+        response.IsNoStore() ||
+        (Vary.FromResponse(response).IsAny &&
+         Etag.FromResponse(response).IsEmpty);
+
     public static bool IsNotModified(this HttpResponseMessage response) =>
         response.StatusCode == HttpStatusCode.NotModified;
 

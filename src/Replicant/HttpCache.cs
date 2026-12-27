@@ -92,17 +92,15 @@ public partial class HttpCache :
         Cancel cancel = default)
     {
         var session = new CacheSession(store, staleIfError, cache404, maxRetries, minFreshness, alwaysRevalidate);
+        using var attempts = new RequestAttempts(uri, modifyRequest, GetClient);
+        var key = await CacheKey.FromRequestAsync(attempts.Request, uri, cancel);
         var (revalidated, stored, resultFile, response) = await session.ProcessAsync(
-            uri,
-            async timestamp =>
+            key,
+            () => attempts.Headers,
+            timestamp =>
             {
-                using var request = BuildRequest(uri, modifyRequest);
-                if (timestamp is { } t)
-                {
-                    t.ApplyHeadersToRequest(request);
-                }
-
-                return await GetClient().SendAsyncEx(request, cancel);
+                attempts.PrepareToSend(timestamp);
+                return attempts.Client.SendAsyncEx(attempts.Request, cancel);
             },
             cancel);
 
@@ -125,17 +123,15 @@ public partial class HttpCache :
         Cancel cancel = default)
     {
         var session = new CacheSession(store, staleIfError, cache404, maxRetries, minFreshness, alwaysRevalidate);
+        using var attempts = new RequestAttempts(uri, modifyRequest, GetClient);
+        var key = CacheKey.FromRequest(attempts.Request, uri, cancel);
         var (revalidated, stored, resultFile, response) = session.Process(
-            uri,
+            key,
+            () => attempts.Headers,
             timestamp =>
             {
-                using var request = BuildRequest(uri, modifyRequest);
-                if (timestamp is { } t)
-                {
-                    t.ApplyHeadersToRequest(request);
-                }
-
-                return GetClient().SendEx(request, cancel);
+                attempts.PrepareToSend(timestamp);
+                return attempts.Client.SendEx(attempts.Request, cancel);
             },
             cancel);
 
@@ -144,20 +140,13 @@ public partial class HttpCache :
             : new(resultFile!.Value, revalidated, stored);
     }
 
-    static HttpRequestMessage BuildRequest(Uri uri, Action<HttpRequestMessage>? modifyRequest)
-    {
-        HttpRequestMessage request = new(HttpMethod.Get, uri);
-        modifyRequest?.Invoke(request);
-        return request;
-    }
-
     HttpClient GetClient() =>
         client ?? clientFunc!();
 
     /// <summary>
     /// Manually add an item to the cache.
     /// </summary>
-    public virtual Task AddItemAsync(
+    public virtual async Task AddItemAsync(
         Uri uri,
         Stream stream,
         DateTimeOffset? expiry = null,
@@ -168,14 +157,14 @@ public partial class HttpCache :
         Headers? trailingHeaders = null,
         Cancel cancel = default)
     {
-        var hash = Hash.Compute(uri.AbsoluteUri);
         var now = DateTimeOffset.Now;
 
+        var key = CacheKey.ForGet(uri);
         var timestamp = new Timestamp(
             expiry,
             modified.GetValueOrDefault(now),
             Etag.FromHeader(etag),
-            hash);
+            key.KeyHash);
 
         responseHeaders ??= [];
         contentHeaders ??= [];
@@ -196,12 +185,24 @@ public partial class HttpCache :
         }
 
         var meta = MetaData.FromEnumerables(uri.AbsoluteUri, responseHeaders, contentHeaders, trailingHeaders);
-        return store.AddItemAsync(cancel, _ => Task.FromResult(stream), meta, timestamp);
+        var file = await store.AddItemAsync(cancel, _ => Task.FromResult(stream), meta, timestamp);
+        store.PurgeVariants(key, file);
     }
 
-    async Task<Result> AddItemAsync(HttpResponseMessage response, Uri uri, Cancel cancel) =>
-        new(await store.StoreResponseAsync(response, uri, cancel), true, true);
+    // The item is stored without request headers, so it answers every request for the uri
+    async Task<Result> AddItemAsync(HttpResponseMessage response, Uri uri, Cancel cancel)
+    {
+        var key = CacheKey.ForGet(uri);
+        var file = await store.StoreResponseAsync(response, key, headers: null, cancel);
+        store.PurgeVariants(key, file);
+        return new(file, true, true);
+    }
 
-    Result AddItem(HttpResponseMessage response, Uri uri, Cancel cancel) =>
-        new(store.StoreResponse(response, uri, cancel), true, true);
+    Result AddItem(HttpResponseMessage response, Uri uri, Cancel cancel)
+    {
+        var key = CacheKey.ForGet(uri);
+        var file = store.StoreResponse(response, key, headers: null, cancel);
+        store.PurgeVariants(key, file);
+        return new(file, true, true);
+    }
 }

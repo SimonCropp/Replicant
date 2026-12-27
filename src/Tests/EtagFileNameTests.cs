@@ -153,6 +153,44 @@ public class EtagFileNameTests
         await AssertSingleEntry(path);
     }
 
+    [Test]
+    public async Task Rejected_WithVary_RevalidatesOwnVariant()
+    {
+        var path = CachePath();
+        var server = new EtagServer("\"a/en\"")
+        {
+            Vary = "Accept-Language"
+        };
+        using var handler = new ReplicantHandler(path, server);
+        using var client = new HttpClient(handler);
+
+        async Task Get(string language)
+        {
+            server.Etag = $"\"a/{language}\"";
+            using var request = new HttpRequestMessage(HttpMethod.Get, uri);
+            request.Headers.TryAddWithoutValidation("Accept-Language", language);
+            using var response = await client.SendAsync(request);
+        }
+
+        await Get("en");
+        await Get("fr");
+        await Get("en");
+        await Get("fr");
+        await Assert.That(server.SentIfNoneMatch.Count).IsEqualTo(2);
+
+        foreach (var file in Directory.GetFiles(path, "*.bin"))
+        {
+            File.SetLastWriteTimeUtc(file, DateTime.UtcNow.AddDays(-1));
+        }
+
+        await Get("en");
+        await Get("fr");
+
+        await Assert.That(server.SentIfNoneMatch)
+            .IsEquivalentTo(new[] { null, null, "\"a/en\"", "\"a/fr\"" }, CollectionOrdering.Matching);
+        await Assert.That(Directory.GetFiles(path).Length).IsEqualTo(4);
+    }
+
     // The ETag comes from the server, so it must not be able to choose where a file is written
     [Test]
     [Arguments("\"/../../outside\"")]
@@ -191,6 +229,9 @@ public class EtagFileNameTests
             // Stored under another name since the first was locked
             WriteEntry(path, $"{hash}_{date}_Stag{guid}"),
             WriteEntry(path, $"{hash}_{date}_{guid}"),
+            // Stored for a response with a Vary header
+            WriteEntry(path, $"{hash}-0123456789abcdef_{date}_Stag"),
+            WriteEntry(path, $"{hash}-0123456789abcdef_{date}_Stag{guid}"),
             // Not from a cache
             WriteEntry(path, "other")
         ];
@@ -264,9 +305,22 @@ public class EtagFileNameTests
         await AssertLong(CachePath(), etag, false);
     }
 
-    static async Task AssertLong(string path, string etag, bool fits)
+    // The variant in the file name takes another 17
+    [Test]
+    [Arguments(173, true)]
+    [Arguments(174, false)]
+    public async Task Long_WithVary_IsCached(int length, bool fits)
     {
-        var server = new EtagServer(etag);
+        var etag = $"\"{new string('a', length)}\"";
+        await AssertLong(CachePath(), etag, fits, "Accept-Language");
+    }
+
+    static async Task AssertLong(string path, string etag, bool fits, string? vary = null)
+    {
+        var server = new EtagServer(etag)
+        {
+            Vary = vary
+        };
         using var handler = new ReplicantHandler(path, server);
         using var client = new HttpClient(handler);
 
@@ -298,13 +352,14 @@ public class EtagFileNameTests
     {
         var files = Directory.GetFiles(path);
         await Assert.That(files.Length).IsEqualTo(2);
-        await Assert.That(files.Select(_ => Path.GetFileName(_)).All(_ => _.StartsWith($"{Hash.Compute(uri)}_"))).IsTrue();
+        await Assert.That(files.Select(_ => Path.GetFileName(_)).All(_ => _.StartsWith(Hash.Compute(uri)))).IsTrue();
     }
 
     class EtagServer(string etag) :
         HttpMessageHandler
     {
         public string Etag { get; set; } = etag;
+        public string? Vary { get; init; }
         public List<string?> SentIfNoneMatch { get; } = [];
 
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, Cancel cancel) =>
@@ -328,6 +383,11 @@ public class EtagFileNameTests
                 Content = new StringContent(ifNoneMatch == Etag ? "" : "content")
             };
             response.Headers.TryAddWithoutValidation("ETag", Etag);
+            if (Vary != null)
+            {
+                response.Headers.TryAddWithoutValidation("Vary", Vary);
+            }
+
             response.Headers.CacheControl = new()
             {
                 MaxAge = TimeSpan.FromDays(1)

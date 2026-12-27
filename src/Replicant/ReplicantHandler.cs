@@ -1,7 +1,9 @@
 namespace Replicant;
 
 /// <summary>
-/// A <see cref="DelegatingHandler"/> that caches HTTP GET and HEAD responses to disk.
+/// A <see cref="DelegatingHandler"/> that caches HTTP GET, HEAD and QUERY responses to disk.
+/// Responses are cached per request content, so any request content is buffered in memory before it is sent.
+/// Responses that have a Vary header are also cached per value of the request headers it names.
 /// Non-success responses are returned to the caller (not thrown) and are not cached, unless 404 caching is enabled.
 /// </summary>
 public class ReplicantHandler : DelegatingHandler
@@ -74,8 +76,7 @@ public class ReplicantHandler : DelegatingHandler
     protected override Task<HttpResponseMessage> SendAsync(
         HttpRequestMessage request, Cancel cancel)
     {
-        if (request.Method != HttpMethod.Get &&
-            request.Method != HttpMethod.Head)
+        if (!CacheKey.IsCacheable(request.Method))
         {
             return base.SendAsync(request, cancel);
         }
@@ -86,9 +87,12 @@ public class ReplicantHandler : DelegatingHandler
     async Task<HttpResponseMessage> SendAsyncCore(
         HttpRequestMessage request, Cancel cancel)
     {
-        var uri = request.RequestUri!;
+        var key = await CacheKey.FromRequestAsync(request, request.RequestUri!, cancel);
+        // Read now, since the conditional headers and the inner handlers change the request
+        var headers = new RequestHeaders(request);
         var (_, _, resultFile, response) = await session.ProcessAsync(
-            uri,
+            key,
+            () => headers,
             possibleTimestamp =>
             {
                 if (possibleTimestamp is { } timestamp)
@@ -108,7 +112,7 @@ public class ReplicantHandler : DelegatingHandler
     protected override HttpResponseMessage Send(
         HttpRequestMessage request, Cancel cancel)
     {
-        if (request.Method != HttpMethod.Get && request.Method != HttpMethod.Head)
+        if (!CacheKey.IsCacheable(request.Method))
         {
             return base.Send(request, cancel);
         }
@@ -119,9 +123,12 @@ public class ReplicantHandler : DelegatingHandler
     HttpResponseMessage SendCore(
         HttpRequestMessage request, Cancel cancel)
     {
-        var uri = request.RequestUri!;
+        var key = CacheKey.FromRequest(request, request.RequestUri!, cancel);
+        // Read now, since the conditional headers and the inner handlers change the request
+        var headers = new RequestHeaders(request);
         var (_, _, resultFile, response) = session.Process(
-            uri,
+            key,
+            () => headers,
             timestamp =>
             {
                 if (timestamp is { } t)
